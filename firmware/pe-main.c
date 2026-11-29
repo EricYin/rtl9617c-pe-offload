@@ -12,21 +12,62 @@
 
 #include "rtl9617c-pe-abi.h"
 
-#define PE_FW_VERSION		0x00020000U	/* v2.0.0 */
+#define PE_FW_VERSION		0x00030000U	/* v3.0.0 */
 #define PE_LOG_MASK		(RTL_PE_LOG_SIZE - 1U)
 
 /*
- * ATU entry 1: 0x1000 -> 0xf430 (NE PTP 1 ns timer at 0xb000e01c)
- * ATU entry 2: 0x1100 -> 512 KiB coherent pool at 0xb1000000 + (pool_dma & 0xfffff)
+ * ATU entry 1: 0x1000 -> 0xf430 (NE regs: L3QM 0x6000..0x7300, PTP timer 0xe01c)
+ * ATU entry 2: 0x1100 -> 512 KiB coherent TX pool at 0xb1000000 + (pool_dma & 0xfffff)
  * ATU entry 3: 0x1200 -> 128 KiB PE SHM/rings at 0xb2000000 + (pe_dma & 0xfffff)
  * ATU entry 4: 0x1300 -> 0xf700 (DMA_LSO at 0xb3001000)
+ * ATU entry 6: 0x1400 -> 1 MiB coherent L3QM Direct-RX pool at 0xb4000000
+ * ATU entry 7: 0x1500 -> 0x9050 (IPsec HW Crypto Engine at 0xb5000000)
  */
+#define PE_NE_BASE_VA		0xb0000000U
 #define PE_PTP_TIMER_VA		0xb000e01cU
 #define PE_PTP_NS_MASK		0x3fffffffU
 #define PE_NS_PER_SEC		1000000000U
 #define PE_WIN_TARGET_NS	200000000U	/* 200 ms sampling window */
 #define PE_IDLE_PAUSE_ITERS	2000U		/* ~5 us pure-IMEM backoff */
 #define PE_PTP_POLL_DIV		200U		/* ~1 ms NE APB read cadence */
+
+/* L3QM Direct-RX registers via ATU[1] (0xb0000000 -> 0xf4300000) */
+#define PE_QM_EPP_STATUS1_VA	(PE_NE_BASE_VA + 0x65a0U)
+#define PE_QM_PUSH_RDY_VA(c)	(PE_NE_BASE_VA + 0x6368U + ((c) * 8U))
+#define PE_QM_PUSH_PADDR_VA(c)	(PE_NE_BASE_VA + 0x636cU + ((c) * 8U))
+#define PE_QM_EPP_WRPTR_VA(v)	(PE_NE_BASE_VA + 0x7000U + ((v) * 4U))
+#define PE_QM_EPP_RDPTR_VA(v)	(PE_NE_BASE_VA + 0x7100U + ((v) * 4U))
+#define PE_QM_RING_SIZE		1024U
+#define PE_QM_RING_MASK		(PE_QM_RING_SIZE - 1U)
+#define PE_QM_VOQS		8U
+#define PE_QM_CMD_VALID		0x50U
+
+/* Direct-RX 1 MiB pool via ATU[6] */
+#define PE_RX_POOL_VA		0xb4000000U
+
+/* Hardware IPsec Crypto DMA Engine via ATU[7] (0xb5000000 -> 0x90500000) */
+#define PE_CRYPTO_VA		0xb5000000U
+#define PE_CR_SRC_W0		0x004U
+#define PE_CR_SRC_ADDR		0x008U
+#define PE_CR_CTRL_STAT		0x010U
+#define PE_CR_IRQ_CTRL		0x014U
+#define PE_CR_DMA_BURST		0x018U
+#define PE_CR_ERR_STAT		0x01cU
+#define PE_CR_MODE_CTRL		0x030U
+#define PE_CR_KEY_SLOT0		0x500U
+#define PE_CR_REV		0x888U
+#define PE_CR_DST_W0		0x1004U
+#define PE_CR_DST_ADDR		0x1008U
+#define PE_CR_REV_EXPECT	0x20200104U
+
+#define PE_CR_OFF_CMD		0x000U
+#define PE_CR_OFF_KEY		0x040U
+#define PE_CR_OFF_IV		0x080U
+#define PE_CR_OFF_AAD		0x0c0U
+#define PE_CR_OFF_ICV		0x100U
+#define PE_CR_OFF_ZERO		0x140U
+#define PE_CR_OFF_KAT_SRC	0x180U
+#define PE_CR_OFF_KAT_DST	0x200U
 
 #define PE_POOL_KSEG1_BASE	0xb1000000U
 #define PE_DMA_BASE_VA		0xb3001000U
@@ -106,7 +147,75 @@ struct pe_dp_state {
 	u8  fq_tb_valid;
 	u32 mcast_tb_ns;
 	u8  mcast_tb_valid;
+
+	/* L3QM Direct-RX per-VoQ read pointers (16 bytes) */
+	u16 rx_rd[PE_QM_VOQS];
 };
+
+static inline u16 rd_be16(volatile const u8 *p)
+{
+	return ((u16)p[0] << 8) | (u16)p[1];
+}
+
+static inline u32 rd_be32(volatile const u8 *p)
+{
+	return ((u32)p[0] << 24) | ((u32)p[1] << 16) |
+	       ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static inline void wr_be16(volatile u8 *p, u16 v)
+{
+	p[0] = (u8)(v >> 8);
+	p[1] = (u8)v;
+}
+
+static inline void wr_be32(volatile u8 *p, u32 v)
+{
+	p[0] = (u8)(v >> 24);
+	p[1] = (u8)(v >> 16);
+	p[2] = (u8)(v >> 8);
+	p[3] = (u8)v;
+}
+
+static inline void wr_le32(volatile u8 *p, u32 v)
+{
+	p[0] = (u8)v;
+	p[1] = (u8)(v >> 8);
+	p[2] = (u8)(v >> 16);
+	p[3] = (u8)(v >> 24);
+}
+
+static void pe_copy_bytes(volatile u8 *dst, volatile const u8 *src, u32 n)
+{
+	u32 i;
+
+	for (i = 0; i < n; i++)
+		dst[i] = src[i];
+}
+
+static void pe_zero_bytes(volatile u8 *dst, u32 n)
+{
+	u32 i;
+
+	for (i = 0; i < n; i++)
+		dst[i] = 0;
+}
+
+static int pe_mac_nonzero(volatile const u8 *m)
+{
+	return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0;
+}
+
+static u16 pe_ip4_csum(volatile const u8 *hdr, u32 len)
+{
+	u32 sum = 0, i;
+
+	for (i = 0; i + 1U < len; i += 2U)
+		sum += rd_be16(hdr + i);
+	while (sum >> 16)
+		sum = (sum & 0xffffU) + (sum >> 16);
+	return (u16)(~sum & 0xffffU);
+}
 
 static inline void pe_sync(void)
 {
@@ -285,6 +394,18 @@ static inline u32 slot_wire_len(const struct pe_dp_state *dp, u16 slot_id)
 	return (len > RTL_PE_DMA_HDR_LEN) ? (len - RTL_PE_DMA_HDR_LEN) : len;
 }
 
+static void pe_qm_push(u32 cpu_port, u32 pa_eq)
+{
+	u32 tries = 4096U;
+
+	while (tries--) {
+		if (pe_rd32(PE_QM_PUSH_RDY_VA(cpu_port)) & 0x80000000U) {
+			pe_wr32(PE_QM_PUSH_PADDR_VA(cpu_port), pa_eq);
+			return;
+		}
+	}
+}
+
 static inline void dp_return_slot(volatile struct rtl_pe_shm *shm,
 				  volatile u32 *free_ring,
 				  struct pe_dp_state *dp, u16 slot_id)
@@ -295,21 +416,39 @@ static inline void dp_return_slot(volatile struct rtl_pe_shm *shm,
 	shm->free_prod = dp->free_prod;
 }
 
+static inline u32 dp_reclaim_one(volatile struct rtl_pe_shm *shm,
+				 volatile u32 *free_ring,
+				 volatile u32 *rx_track,
+				 struct pe_dp_state *dp, u32 cpu_port)
+{
+	u16 slot_id = dp->dma_slot[dp->dma_tail];
+	u32 rx_cmd = rx_track[dp->dma_tail];
+	u32 got = 0;
+
+	if (slot_id != PE_SLOT_NONE) {
+		dp->dma_slot[dp->dma_tail] = PE_SLOT_NONE;
+		dp_return_slot(shm, free_ring, dp, slot_id);
+		got = 1U;
+	}
+	if (rx_cmd) {
+		rx_track[dp->dma_tail] = 0U;
+		pe_qm_push(cpu_port, rx_cmd);
+		shm->direct_rx_recycled = shm->direct_rx_recycled + 1U;
+		got = 1U;
+	}
+	return got;
+}
+
 static u32 dp_reclaim_dma(volatile struct rtl_pe_shm *shm,
 			  volatile u32 *free_ring,
-			  struct pe_dp_state *dp, u32 vp_va)
+			  volatile u32 *rx_track,
+			  struct pe_dp_state *dp, u32 vp_va, u32 cpu_port)
 {
 	u32 hw = pe_rd32(vp_va + PE_DMA_VP_READ_OFF) & RTL_PE_DMA_MASK;
 	u32 reclaimed = 0;
 
 	while (((hw - dp->dma_tail) & RTL_PE_DMA_MASK) > RTL_PE_DMA_GUARD) {
-		u16 slot_id = dp->dma_slot[dp->dma_tail];
-
-		if (slot_id != PE_SLOT_NONE) {
-			dp->dma_slot[dp->dma_tail] = PE_SLOT_NONE;
-			dp_return_slot(shm, free_ring, dp, slot_id);
-			reclaimed++;
-		}
+		reclaimed += dp_reclaim_one(shm, free_ring, rx_track, dp, cpu_port);
 		dp->dma_tail = (dp->dma_tail + 1U) & RTL_PE_DMA_MASK;
 		dp->dma_idle_cnt = 0;
 	}
@@ -318,13 +457,7 @@ static u32 dp_reclaim_dma(volatile struct rtl_pe_shm *shm,
 	if (dp->dma_tail != dp->dma_head && hw == dp->dma_head) {
 		if (++dp->dma_idle_cnt >= 40U) {
 			while (dp->dma_tail != dp->dma_head) {
-				u16 slot_id = dp->dma_slot[dp->dma_tail];
-
-				if (slot_id != PE_SLOT_NONE) {
-					dp->dma_slot[dp->dma_tail] = PE_SLOT_NONE;
-					dp_return_slot(shm, free_ring, dp, slot_id);
-					reclaimed++;
-				}
+				reclaimed += dp_reclaim_one(shm, free_ring, rx_track, dp, cpu_port);
 				dp->dma_tail = (dp->dma_tail + 1U) & RTL_PE_DMA_MASK;
 			}
 			dp->dma_idle_cnt = 0;
@@ -346,6 +479,7 @@ static inline u32 dp_dma_avail(const struct pe_dp_state *dp)
 
 static int dp_submit_dma(volatile struct rtl_pe_shm *shm,
 			 volatile struct rtl_pe_dma_desc *dma_desc,
+			 volatile u32 *rx_track,
 			 struct pe_dp_state *dp, u32 vp_va, u32 pool_dma,
 			 u16 slot_id)
 {
@@ -358,6 +492,50 @@ static int dp_submit_dma(volatile struct rtl_pe_shm *shm,
 	dma_desc[idx].addr = pool_dma + ((u32)slot_id * RTL_PE_SLOT_SIZE);
 	dma_desc[idx].ctrl = dp->pkt_desc_ctrl[slot_id];
 	dp->dma_slot[idx] = slot_id;
+	rx_track[idx] = 0U;
+
+	next_head = (idx + 1U) & RTL_PE_DMA_MASK;
+	pe_sync();
+	dp->dma_head = next_head;
+	pe_wr32(vp_va + PE_DMA_VP_WRITE_OFF, next_head);
+	pe_wr32(vp_va + PE_DMA_VP_MISC_IRQ_OFF, PE_DMA_VP_MISC_IRQ_TX);
+	shm->dma_tx_head = next_head;
+	return 0;
+}
+
+static int dp_submit_direct_dma(volatile struct rtl_pe_shm *shm,
+				volatile struct rtl_pe_dma_desc *dma_desc,
+				volatile u32 *rx_track,
+				struct pe_dp_state *dp, u32 vp_va,
+				u32 hdr_va, u32 hdr_pa, u32 wire_len,
+				u32 out_ldpid, u32 lspid, u32 pa_eq)
+{
+	u32 idx = dp->dma_head;
+	u32 next_head, hdr_hi;
+	volatile u8 *h = (volatile u8 *)hdr_va;
+
+	if (!dp_dma_avail(dp))
+		return -1;
+
+	if (wire_len < 60U) {
+		pe_zero_bytes(h + RTL_PE_DMA_HDR_LEN + wire_len, 60U - wire_len);
+		wire_len = 60U;
+	}
+
+	/* 16B DMA_LSO TX header: lso_para0=0, lso_para1=wire_len, header_a */
+	hdr_hi = ((out_ldpid & 0x3fU) << 3) |
+		 ((lspid & 0x3fU) << 9) |
+		 ((wire_len & 0x3fffU) << 15) |
+		 ((out_ldpid == 0x19U) ? 0U : (1U << 29));
+	wr_le32(h + 0, 0U);
+	wr_le32(h + 4, wire_len & 0xffffU);
+	wr_le32(h + 8, 0U);
+	wr_le32(h + 12, hdr_hi);
+
+	dma_desc[idx].addr = hdr_pa;
+	dma_desc[idx].ctrl = 0x61000002U | (((wire_len + RTL_PE_DMA_HDR_LEN) & 0xffffU) << 8);
+	dp->dma_slot[idx] = PE_SLOT_NONE;
+	rx_track[idx] = pa_eq;
 
 	next_head = (idx + 1U) & RTL_PE_DMA_MASK;
 	pe_sync();
@@ -566,16 +744,24 @@ static void fq_drop_fattest(volatile struct rtl_pe_shm *shm,
 
 static void dp_reset_queues(volatile struct rtl_pe_shm *shm,
 			    volatile u32 *free_ring,
-			    struct pe_dp_state *dp, int drop_queued)
+			    volatile u32 *rx_track,
+			    struct pe_dp_state *dp, u32 cpu_port,
+			    int drop_queued)
 {
 	u32 i;
 
 	for (i = 0; i < RTL_PE_DMA_ENTRIES; i++) {
 		u16 s = dp->dma_slot[i];
+		u32 rc = rx_track[i];
 
 		if (s != PE_SLOT_NONE) {
 			dp->dma_slot[i] = PE_SLOT_NONE;
 			dp_return_slot(shm, free_ring, dp, s);
+		}
+		if (rc) {
+			rx_track[i] = 0U;
+			pe_qm_push(cpu_port, rc);
+			shm->direct_rx_recycled = shm->direct_rx_recycled + 1U;
 		}
 	}
 	dp->dma_head = 0;
@@ -650,6 +836,8 @@ static void dp_init(struct pe_dp_state *dp)
 	dp->fq_tb_valid = 0;
 	dp->mcast_tb_ns = 0;
 	dp->mcast_tb_valid = 0;
+	for (i = 0; i < PE_QM_VOQS; i++)
+		dp->rx_rd[i] = 0;
 }
 
 static u32 dp_drain_tx_ring(volatile struct rtl_pe_shm *shm,
@@ -732,6 +920,7 @@ static u32 dp_drain_tx_ring(volatile struct rtl_pe_shm *shm,
 
 static u32 dp_service_mcast(volatile struct rtl_pe_shm *shm,
 			    volatile struct rtl_pe_dma_desc *dma_desc,
+			    volatile u32 *rx_track,
 			    struct pe_dp_state *dp, u32 vp_va, u32 pool_dma,
 			    u32 mcast_rate_kbps, u32 now_ns)
 {
@@ -756,7 +945,7 @@ static u32 dp_service_mcast(volatile struct rtl_pe_shm *shm,
 			}
 		}
 
-		if (dp_submit_dma(shm, dma_desc, dp, vp_va, pool_dma, slot_id) < 0)
+		if (dp_submit_dma(shm, dma_desc, rx_track, dp, vp_va, pool_dma, slot_id) < 0)
 			break;
 
 		dp->mcast_head = dp->pkt_next[slot_id];
@@ -877,6 +1066,7 @@ static u16 fq_codel_dequeue_flow(volatile struct rtl_pe_shm *shm,
 static u32 dp_service_fq_codel(volatile struct rtl_pe_shm *shm,
 			       volatile struct rtl_pe_dma_desc *dma_desc,
 			       volatile u32 *free_ring,
+			       volatile u32 *rx_track,
 			       struct pe_dp_state *dp, u32 vp_va, u32 pool_dma,
 			       u32 pool_va, u32 rate_kbps, u32 target_ns,
 			       u32 interval_ns, u32 quantum, u32 ecn_en,
@@ -951,7 +1141,7 @@ static u32 dp_service_fq_codel(volatile struct rtl_pe_shm *shm,
 		else if (from_list == PE_FLOW_IN_NEW)
 			fq_list_push(dp, f, PE_FLOW_IN_OLD);
 
-		if (dp_submit_dma(shm, dma_desc, dp, vp_va, pool_dma, slot_id) < 0) {
+		if (dp_submit_dma(shm, dma_desc, rx_track, dp, vp_va, pool_dma, slot_id) < 0) {
 			dp_return_slot(shm, free_ring, dp, slot_id);
 			shm->feat[RTL_PE_FEAT_FQ_CODEL_BIT].drops++;
 			break;
@@ -970,8 +1160,841 @@ static u32 dp_service_fq_codel(volatile struct rtl_pe_shm *shm,
 	return sent;
 }
 
+/* ===================== HW Crypto Engine (ATU[7] 0xb5000000) ===================== */
+
+static void pe_crypto_hw_init(void)
+{
+	pe_wr32(PE_CRYPTO_VA + PE_CR_CTRL_STAT,
+		pe_rd32(PE_CRYPTO_VA + PE_CR_CTRL_STAT) | 0x80000001U);
+	pe_idle_pause(400U);
+	pe_wr32(PE_CRYPTO_VA + PE_CR_CTRL_STAT,
+		pe_rd32(PE_CRYPTO_VA + PE_CR_CTRL_STAT) & ~0x80U);
+	pe_wr32(PE_CRYPTO_VA + PE_CR_MODE_CTRL,
+		pe_rd32(PE_CRYPTO_VA + PE_CR_MODE_CTRL) | 0x0000061eU);
+	pe_wr32(PE_CRYPTO_VA + PE_CR_DMA_BURST,
+		pe_rd32(PE_CRYPTO_VA + PE_CR_DMA_BURST) | 0x01010000U);
+	pe_wr32(PE_CRYPTO_VA + PE_CR_ERR_STAT, 0x0000ffffU);
+	pe_wr32(PE_CRYPTO_VA + PE_CR_CTRL_STAT, 0x00000010U);
+	pe_wr32(PE_CRYPTO_VA + PE_CR_IRQ_CTRL, 0x0000ffffU);
+	pe_sync();
+}
+
+static inline void pe_cr_src(u32 w0, u32 addr)
+{
+	pe_sync();
+	pe_wr32(PE_CRYPTO_VA + PE_CR_SRC_W0, w0);
+	pe_wr32(PE_CRYPTO_VA + PE_CR_SRC_ADDR, addr);
+}
+
+static inline void pe_cr_dst(u32 w0, u32 addr)
+{
+	pe_sync();
+	pe_wr32(PE_CRYPTO_VA + PE_CR_DST_W0, w0);
+	pe_wr32(PE_CRYPTO_VA + PE_CR_DST_ADDR, addr);
+}
+
+static int pe_crypto_wait_done(void)
+{
+	u32 loops = 200000U;
+
+	while (loops--) {
+		u32 err = pe_rd32(PE_CRYPTO_VA + PE_CR_ERR_STAT);
+		u32 st;
+
+		if (err) {
+			pe_wr32(PE_CRYPTO_VA + PE_CR_ERR_STAT, err);
+			pe_crypto_hw_init();
+			return -1;
+		}
+		st = pe_rd32(PE_CRYPTO_VA + PE_CR_CTRL_STAT);
+		if (st & 0x10U) {
+			pe_wr32(PE_CRYPTO_VA + PE_CR_CTRL_STAT, 0x10U);
+			pe_sync();
+			return 0;
+		}
+	}
+	pe_crypto_hw_init();
+	return -1;
+}
+
+static u32 pe_aes_kl(u32 keylen)
+{
+	if (keylen == 32U)
+		return 2U;
+	if (keylen == 24U)
+		return 1U;
+	return 0U;
+}
+
+static int pe_crypto_gcm(u32 sc_va, u32 sc_pa, u32 enc,
+			 volatile const u8 *key, u32 keylen,
+			 const u8 *iv12, const u8 *aad, u32 aad_len,
+			 u32 src_pa, u32 dst_pa, u32 pt_len)
+{
+	volatile u32 *cmd = (volatile u32 *)(sc_va + PE_CR_OFF_CMD);
+	volatile u8 *ivp = (volatile u8 *)(sc_va + PE_CR_OFF_IV);
+	volatile u8 *aadp = (volatile u8 *)(sc_va + PE_CR_OFF_AAD);
+	volatile u8 *zerop = (volatile u8 *)(sc_va + PE_CR_OFF_ZERO);
+	u32 kl = pe_aes_kl(keylen);
+	u32 aad_pad = (16U - (aad_len & 0xfU)) & 0xfU;
+	u32 data_pad = (16U - (pt_len & 0xfU)) & 0xfU;
+	u32 i;
+
+	for (i = 0; i < 8U; i++) {
+		u32 w = (i * 4U < keylen) ? rd_be32(key + i * 4U) : 0U;
+
+		pe_wr32(PE_CRYPTO_VA + PE_CR_KEY_SLOT0 + i * 4U, w);
+	}
+
+	for (i = 0; i < 7U; i++)
+		cmd[i] = 0U;
+	cmd[0] = (enc ? 0x40000088U : 0x40000008U) | (kl << 8);
+	cmd[1] = 0x00020000U | ((pt_len & 0xfU) << 4) | (aad_len & 0xfU);
+	cmd[2] = ((((aad_len + 15U) >> 4) & 0x3fU) << 8) |
+		 (((pt_len + 15U) >> 4) << 16);
+
+	for (i = 0; i < 12U; i++)
+		ivp[i] = iv12[i];
+	ivp[12] = 0;
+	ivp[13] = 0;
+	ivp[14] = 0;
+	ivp[15] = 1;
+
+	for (i = 0; i < aad_len; i++)
+		aadp[i] = aad[i];
+	pe_zero_bytes(zerop, 16U);
+	pe_sync();
+
+	pe_cr_dst(0x68000000U | (pt_len & 0xffffffU), dst_pa);
+	pe_cr_dst(0x50000000U | 16U, sc_pa + PE_CR_OFF_ICV);
+
+	pe_cr_src(0x67008000U, sc_pa + PE_CR_OFF_CMD);
+	pe_cr_src(0x64008040U, sc_pa + PE_CR_OFF_IV);
+	if (aad_len) {
+		pe_cr_src(0x40000000U | ((aad_len & 0x1fU) << 8),
+			  sc_pa + PE_CR_OFF_AAD);
+		if (aad_pad)
+			pe_cr_src(0x40000000U | ((aad_pad & 0xfU) << 8),
+				  sc_pa + PE_CR_OFF_ZERO);
+	}
+	pe_cr_src((data_pad ? 0x40000000U : 0x50000000U) |
+		  ((pt_len & 0x3fffU) << 14), src_pa);
+	if (data_pad)
+		pe_cr_src(0x50000000U | ((data_pad & 0x3fffU) << 14),
+			  sc_pa + PE_CR_OFF_ZERO);
+
+	return pe_crypto_wait_done();
+}
+
+static int pe_crypto_cbc(u32 sc_va, u32 sc_pa, u32 enc,
+			 volatile const u8 *key, u32 keylen,
+			 const u8 *iv16, u32 src_pa, u32 dst_pa, u32 len)
+{
+	volatile u32 *cmd = (volatile u32 *)(sc_va + PE_CR_OFF_CMD);
+	volatile u8 *keyp = (volatile u8 *)(sc_va + PE_CR_OFF_KEY);
+	volatile u8 *ivp = (volatile u8 *)(sc_va + PE_CR_OFF_IV);
+	u32 kl = pe_aes_kl(keylen);
+	u32 i;
+
+	for (i = 0; i < 7U; i++)
+		cmd[i] = 0U;
+	cmd[0] = (enc ? 0x40000081U : 0x40000001U) | (kl << 8);
+	cmd[1] = 0x00020000U | ((len & 0xfU) << 4);
+	cmd[2] = ((len + 15U) >> 4) << 16;
+
+	pe_copy_bytes(keyp, key, keylen);
+	for (i = 0; i < 16U; i++)
+		ivp[i] = iv16[i];
+	pe_sync();
+
+	pe_cr_dst(0x78000000U | (len & 0xffffffU), dst_pa);
+	pe_cr_src(0x63000000U, sc_pa + PE_CR_OFF_CMD);
+	pe_cr_src(0x60000000U | ((keylen >> 2) & 0xfU), sc_pa + PE_CR_OFF_KEY);
+	pe_cr_src(0x60000040U, sc_pa + PE_CR_OFF_IV);
+	pe_cr_src(0x50000000U | ((len & 0x3fffU) << 14), src_pa);
+
+	return pe_crypto_wait_done();
+}
+
+/* NIST SP 800-38D AES-128-GCM KAT (encrypt + decrypt verify via ATU[7]) */
+static u32 pe_crypto_run_kat(volatile struct rtl_pe_shm *shm,
+			     u32 sc_va, u32 sc_pa)
+{
+	static const u8 kat_key[16] = {
+		0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+		0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08
+	};
+	static const u8 kat_iv[12] = {
+		0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad,
+		0xde, 0xca, 0xf8, 0x88
+	};
+	static const u8 kat_aad[20] = {
+		0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef,
+		0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef,
+		0xab, 0xad, 0xda, 0xd2
+	};
+	static const u8 kat_pt[32] = {
+		0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5,
+		0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26, 0x9a,
+		0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda,
+		0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31, 0x8a, 0x72
+	};
+	static const u8 kat_ct[32] = {
+		0x42, 0x83, 0x1e, 0xc2, 0x21, 0x77, 0x74, 0x24,
+		0x4b, 0x72, 0x21, 0xb7, 0x84, 0xd0, 0xd4, 0x9c,
+		0xe3, 0xaa, 0x21, 0x2f, 0x2c, 0x02, 0xa4, 0xe0,
+		0x35, 0xc1, 0x7e, 0x23, 0x29, 0xac, 0xa1, 0x2e
+	};
+	static const u8 kat_tag[16] = {
+		0xe1, 0x3e, 0x14, 0x34, 0x28, 0x5a, 0x94, 0x26,
+		0xad, 0xdf, 0xbf, 0xc2, 0x70, 0xd2, 0x7f, 0x16
+	};
+	volatile u8 *ksrc = (volatile u8 *)(sc_va + PE_CR_OFF_KAT_SRC);
+	volatile u8 *kdst = (volatile u8 *)(sc_va + PE_CR_OFF_KAT_DST);
+	volatile u8 *kicv = (volatile u8 *)(sc_va + PE_CR_OFF_ICV);
+	u32 rev, i;
+
+	rev = pe_rd32(PE_CRYPTO_VA + PE_CR_REV);
+	shm->crypto_rev = rev;
+	if (rev != PE_CR_REV_EXPECT)
+		return 0U;
+
+	pe_crypto_hw_init();
+	for (i = 0; i < 32U; i++)
+		ksrc[i] = kat_pt[i];
+	if (pe_crypto_gcm(sc_va, sc_pa, 1U, kat_key, 16U, kat_iv, kat_aad, 20U,
+			  sc_pa + PE_CR_OFF_KAT_SRC, sc_pa + PE_CR_OFF_KAT_DST,
+			  32U) != 0)
+		return 0U;
+	for (i = 0; i < 32U; i++)
+		if (kdst[i] != kat_ct[i])
+			return 0U;
+	for (i = 0; i < 16U; i++)
+		if (kicv[i] != kat_tag[i])
+			return 0U;
+
+	for (i = 0; i < 32U; i++)
+		ksrc[i] = kat_ct[i];
+	if (pe_crypto_gcm(sc_va, sc_pa, 0U, kat_key, 16U, kat_iv, kat_aad, 20U,
+			  sc_pa + PE_CR_OFF_KAT_SRC, sc_pa + PE_CR_OFF_KAT_DST,
+			  32U) != 0)
+		return 0U;
+	for (i = 0; i < 32U; i++)
+		if (kdst[i] != kat_pt[i])
+			return 0U;
+	for (i = 0; i < 16U; i++)
+		if (kicv[i] != kat_tag[i])
+			return 0U;
+
+	shm->crypto_ops = shm->crypto_ops + 2U;
+	return 1U;
+}
+
+/* ===================== HW IPsec ESP & SRv6 Data Plane ===================== */
+
+/* Returns: 1=transformed ready to TX, 0=no match, -1=matched but drop */
+static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
+			volatile struct rtl_pe_ipsec_sa *sas,
+			u32 sc_va, u32 sc_pa, u32 tmp_va, u32 tmp_pa,
+			u32 buf_va, u32 buf_pa, u32 pkt_off, u32 pkt_len,
+			u32 *out_hdr_va, u32 *out_hdr_pa, u32 *out_len,
+			u32 *out_ldpid)
+{
+	volatile u8 *pkt = (volatile u8 *)(buf_va + pkt_off);
+	volatile u8 *tmp = (volatile u8 *)tmp_va;
+	volatile u8 *icvp = (volatile u8 *)(sc_va + PE_CR_OFF_ICV);
+	u16 etype;
+	u32 i;
+
+	if (pkt_len < 34U)
+		return 0;
+	etype = rd_be16(pkt + 12U);
+
+	/* 1. ESP Decrypt path (IPv4 protocol 50) */
+	if (etype == PE_ETH_P_IP && (pkt[14] >> 4) == 4U && pkt[23] == 50U) {
+		u32 ihl = (u32)(pkt[14] & 0xfU) * 4U;
+		u32 ip_tot = rd_be16(pkt + 16U);
+		u32 esp_off, esp_len, spi;
+		volatile struct rtl_pe_ipsec_sa *sa = 0;
+
+		if (ihl < 20U || ip_tot <= ihl + 16U || 14U + ip_tot > pkt_len)
+			return 0;
+		esp_off = 14U + ihl;
+		esp_len = ip_tot - ihl;
+		spi = rd_be32(pkt + esp_off);
+
+		for (i = 0; i < RTL_PE_IPSEC_SA_MAX; i++) {
+			u32 fl = sas[i].flags;
+
+			if ((fl & RTL_PE_SA_F_ACTIVE) &&
+			    !(fl & RTL_PE_SA_F_ENCRYPT) && sas[i].spi == spi) {
+				sa = &sas[i];
+				break;
+			}
+		}
+		if (!sa)
+			return 0;
+
+		{
+			u8 saved_mac[12];
+			u32 ct_len, inner_len;
+			u8 pad_len, nh;
+			int rc;
+
+			for (i = 0; i < 12U; i++)
+				saved_mac[i] = pkt[i];
+
+			if (sa->flags & RTL_PE_SA_F_GCM) {
+				u8 aad[8], iv12[12];
+				u8 diff = 0;
+
+				if (esp_len < 34U) {
+					shm->crypto_errs = shm->crypto_errs + 1U;
+					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+					return -1;
+				}
+				ct_len = esp_len - 32U;
+				for (i = 0; i < 8U; i++)
+					aad[i] = pkt[esp_off + i];
+				for (i = 0; i < 4U; i++)
+					iv12[i] = sa->salt[i];
+				for (i = 0; i < 8U; i++)
+					iv12[4U + i] = pkt[esp_off + 8U + i];
+
+				rc = pe_crypto_gcm(sc_va, sc_pa, 0U,
+						   sa->key, sa->keylen, iv12,
+						   aad, 8U,
+						   buf_pa + pkt_off + esp_off + 16U,
+						   tmp_pa, ct_len);
+				if (rc != 0) {
+					shm->crypto_errs = shm->crypto_errs + 1U;
+					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+					return -1;
+				}
+				for (i = 0; i < 16U; i++)
+					diff |= icvp[i] ^ pkt[esp_off + 16U + ct_len + i];
+				if (diff) {
+					shm->crypto_errs = shm->crypto_errs + 1U;
+					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+					return -1;
+				}
+			} else {
+				u8 iv16[16];
+
+				if (esp_len < 40U || ((esp_len - 24U) & 0xfU)) {
+					shm->crypto_errs = shm->crypto_errs + 1U;
+					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+					return -1;
+				}
+				ct_len = esp_len - 24U;
+				for (i = 0; i < 16U; i++)
+					iv16[i] = pkt[esp_off + 8U + i];
+				rc = pe_crypto_cbc(sc_va, sc_pa, 0U,
+						   sa->key, sa->keylen, iv16,
+						   buf_pa + pkt_off + esp_off + 24U,
+						   tmp_pa, ct_len);
+				if (rc != 0) {
+					shm->crypto_errs = shm->crypto_errs + 1U;
+					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+					return -1;
+				}
+			}
+
+			pad_len = tmp[ct_len - 2U];
+			nh = tmp[ct_len - 1U];
+			if ((u32)pad_len + 2U >= ct_len || (nh != 4U && nh != 41U)) {
+				shm->crypto_errs = shm->crypto_errs + 1U;
+				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+				return -1;
+			}
+			inner_len = ct_len - (u32)pad_len - 2U;
+
+			{
+				volatile u8 *out = (volatile u8 *)(buf_va + RTL_PE_DMA_HDR_LEN);
+
+				if (pe_mac_nonzero(sa->outer_dmac))
+					pe_copy_bytes(out, sa->outer_dmac, 6U);
+				else
+					for (i = 0; i < 6U; i++)
+						out[i] = saved_mac[i];
+				if (pe_mac_nonzero(sa->outer_smac))
+					pe_copy_bytes(out + 6U, sa->outer_smac, 6U);
+				else
+					for (i = 0; i < 6U; i++)
+						out[6U + i] = saved_mac[6U + i];
+				wr_be16(out + 12U, (nh == 41U) ? PE_ETH_P_IPV6 : PE_ETH_P_IP);
+				pe_copy_bytes(out + 14U, tmp, inner_len);
+			}
+
+			sa->packets = sa->packets + 1U;
+			shm->crypto_ops = shm->crypto_ops + 1U;
+			*out_hdr_va = buf_va;
+			*out_hdr_pa = buf_pa;
+			*out_len = 14U + inner_len;
+			*out_ldpid = sa->out_ldpid;
+			return 1;
+		}
+	}
+
+	/* 2. ESP Encrypt path (tunnel mode IPv4/IPv6 -> outer IPv4+ESP) */
+	if (etype == PE_ETH_P_IP || etype == PE_ETH_P_IPV6) {
+		volatile struct rtl_pe_ipsec_sa *sa = 0;
+		u32 inner_len = pkt_len - 14U;
+		u32 align, pt_len, pad_len, seq, esp_hdr_len, out_wire;
+		u8 nh = (etype == PE_ETH_P_IPV6) ? 41U : 4U;
+		u8 saved_mac[12];
+		volatile u8 *out = (volatile u8 *)(buf_va + RTL_PE_DMA_HDR_LEN);
+		int rc;
+
+		for (i = 0; i < RTL_PE_IPSEC_SA_MAX; i++) {
+			u32 fl = sas[i].flags;
+
+			if ((fl & (RTL_PE_SA_F_ACTIVE | RTL_PE_SA_F_ENCRYPT)) ==
+			    (RTL_PE_SA_F_ACTIVE | RTL_PE_SA_F_ENCRYPT)) {
+				sa = &sas[i];
+				break;
+			}
+		}
+		if (!sa || inner_len < 20U || inner_len > 1440U)
+			return 0;
+
+		for (i = 0; i < 12U; i++)
+			saved_mac[i] = pkt[i];
+
+		align = (sa->flags & RTL_PE_SA_F_GCM) ? 4U : 16U;
+		pt_len = ((inner_len + 2U + align - 1U) / align) * align;
+		pad_len = pt_len - inner_len - 2U;
+
+		pe_copy_bytes(tmp, pkt + 14U, inner_len);
+		for (i = 0; i < pad_len; i++)
+			tmp[inner_len + i] = (u8)(i + 1U);
+		tmp[pt_len - 2U] = (u8)pad_len;
+		tmp[pt_len - 1U] = nh;
+		pe_sync();
+
+		seq = sa->seq;
+		sa->seq = seq + 1U;
+
+		if (pe_mac_nonzero(sa->outer_dmac))
+			pe_copy_bytes(out, sa->outer_dmac, 6U);
+		else
+			for (i = 0; i < 6U; i++)
+				out[i] = saved_mac[i];
+		if (pe_mac_nonzero(sa->outer_smac))
+			pe_copy_bytes(out + 6U, sa->outer_smac, 6U);
+		else
+			for (i = 0; i < 6U; i++)
+				out[6U + i] = saved_mac[6U + i];
+		wr_be16(out + 12U, PE_ETH_P_IP);
+
+		/* ESP header at out + 34 */
+		wr_be32(out + 34U, sa->spi);
+		wr_be32(out + 38U, seq);
+
+		if (sa->flags & RTL_PE_SA_F_GCM) {
+			u8 aad[8], iv12[12];
+
+			esp_hdr_len = 16U; /* SPI(4) + SEQ(4) + IV(8) */
+			wr_be32(out + 42U, 0U);
+			wr_be32(out + 46U, seq);
+			for (i = 0; i < 8U; i++)
+				aad[i] = out[34U + i];
+			for (i = 0; i < 4U; i++)
+				iv12[i] = sa->salt[i];
+			for (i = 0; i < 8U; i++)
+				iv12[4U + i] = out[42U + i];
+
+			rc = pe_crypto_gcm(sc_va, sc_pa, 1U, sa->key, sa->keylen,
+					   iv12, aad, 8U, tmp_pa,
+					   buf_pa + RTL_PE_DMA_HDR_LEN + 34U + esp_hdr_len,
+					   pt_len);
+			if (rc != 0) {
+				shm->crypto_errs = shm->crypto_errs + 1U;
+				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+				return -1;
+			}
+			pe_copy_bytes(out + 34U + esp_hdr_len + pt_len, icvp, 16U);
+			out_wire = 34U + esp_hdr_len + pt_len + 16U;
+		} else {
+			u8 iv16[16];
+
+			esp_hdr_len = 24U; /* SPI(4) + SEQ(4) + IV(16) */
+			for (i = 0; i < 4U; i++)
+				iv16[i] = sa->salt[i];
+			wr_be32(iv16 + 4U, sa->spi);
+			wr_be32(iv16 + 8U, seq);
+			wr_be32(iv16 + 12U, seq ^ 0xa5a55a5aU);
+			for (i = 0; i < 16U; i++)
+				out[42U + i] = iv16[i];
+
+			rc = pe_crypto_cbc(sc_va, sc_pa, 1U, sa->key, sa->keylen,
+					   iv16, tmp_pa,
+					   buf_pa + RTL_PE_DMA_HDR_LEN + 34U + esp_hdr_len,
+					   pt_len);
+			if (rc != 0) {
+				shm->crypto_errs = shm->crypto_errs + 1U;
+				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+				return -1;
+			}
+			out_wire = 34U + esp_hdr_len + pt_len;
+		}
+
+		/* Outer IPv4 header at out + 14 */
+		out[14] = 0x45U;
+		out[15] = 0x00U;
+		wr_be16(out + 16U, (u16)(out_wire - 14U));
+		wr_be16(out + 18U, (u16)seq);
+		wr_be16(out + 20U, 0x4000U); /* DF */
+		out[22] = 64U;
+		out[23] = 50U; /* IPPROTO_ESP */
+		out[24] = 0U;
+		out[25] = 0U;
+		pe_copy_bytes(out + 26U, (volatile const u8 *)&sa->src_ip, 4U);
+		pe_copy_bytes(out + 30U, (volatile const u8 *)&sa->dst_ip, 4U);
+		wr_be16(out + 24U, pe_ip4_csum(out + 14U, 20U));
+
+		sa->packets = sa->packets + 1U;
+		shm->crypto_ops = shm->crypto_ops + 1U;
+		*out_hdr_va = buf_va;
+		*out_hdr_pa = buf_pa;
+		*out_len = out_wire;
+		*out_ldpid = sa->out_ldpid;
+		return 1;
+	}
+
+	return 0;
+}
+
+static int pe_v6_prefix_match(volatile const u8 *addr,
+			      volatile const u8 *pfx, u32 plen)
+{
+	u32 full = plen >> 3;
+	u32 rem = plen & 7U;
+	u32 i;
+
+	for (i = 0; i < full; i++)
+		if (addr[i] != pfx[i])
+			return 0;
+	if (rem) {
+		u8 mask = (u8)(0xffU << (8U - rem));
+
+		if ((addr[full] & mask) != (pfx[full] & mask))
+			return 0;
+	}
+	return 1;
+}
+
+static int pe_try_srv6(volatile struct rtl_pe_shm *shm,
+		       volatile struct rtl_pe_srv6_rule *rules,
+		       u32 tmp_va, u32 buf_va, u32 buf_pa,
+		       u32 pkt_off, u32 pkt_len,
+		       u32 *out_hdr_va, u32 *out_hdr_pa, u32 *out_len,
+		       u32 *out_ldpid)
+{
+	volatile u8 *pkt = (volatile u8 *)(buf_va + pkt_off);
+	volatile u8 *tmp = (volatile u8 *)tmp_va;
+	volatile struct rtl_pe_srv6_rule *best = 0;
+	u32 best_plen = 0;
+	u16 etype;
+	u32 i;
+
+	if (pkt_len < 54U)
+		return 0;
+	etype = rd_be16(pkt + 12U);
+	if (etype != PE_ETH_P_IPV6 || (pkt[14] >> 4) != 6U)
+		return 0;
+
+	/* Longest-prefix match on IPv6 destination address (pkt + 38) */
+	for (i = 0; i < RTL_PE_SRV6_RULE_MAX; i++) {
+		if (!rules[i].active)
+			continue;
+		if (pe_v6_prefix_match(pkt + 38U, rules[i].match_dst,
+				       rules[i].prefix_len)) {
+			if (!best || rules[i].prefix_len >= best_plen) {
+				best = &rules[i];
+				best_plen = rules[i].prefix_len;
+			}
+		}
+	}
+	if (!best)
+		return 0;
+
+	/* Action 1: SRv6 End (decrement SL, update IPv6 DA from SRH in-place) */
+	if (best->action == RTL_PE_SRV6_ACT_END) {
+		u32 srh_off = 54U;
+		u32 srh_len, sl, le;
+
+		if (pkt[20] != 43U || pkt_len < srh_off + 24U) {
+			shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
+			return -1;
+		}
+		srh_len = ((u32)pkt[srh_off + 1U] + 1U) * 8U;
+		sl = pkt[srh_off + 3U];
+		le = pkt[srh_off + 4U];
+		if (pkt[srh_off + 2U] != 4U || !sl || sl > le + 1U ||
+		    srh_off + srh_len > pkt_len ||
+		    srh_off + 8U + (sl * 16U) > pkt_len) {
+			shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
+			return -1;
+		}
+		sl--;
+		pkt[srh_off + 3U] = (u8)sl;
+		pe_copy_bytes(pkt + 38U, pkt + srh_off + 8U + sl * 16U, 16U);
+		if (pkt[21] > 1U)
+			pkt[21] = (u8)(pkt[21] - 1U);
+		if (pe_mac_nonzero(best->outer_dmac))
+			pe_copy_bytes(pkt, best->outer_dmac, 6U);
+		if (pe_mac_nonzero(best->outer_smac))
+			pe_copy_bytes(pkt + 6U, best->outer_smac, 6U);
+
+		best->packets = best->packets + 1U;
+		*out_hdr_va = buf_va + pkt_off - RTL_PE_DMA_HDR_LEN;
+		*out_hdr_pa = buf_pa + pkt_off - RTL_PE_DMA_HDR_LEN;
+		*out_len = pkt_len;
+		*out_ldpid = best->out_ldpid;
+		return 1;
+	}
+
+	/* Action 2: SRv6 H.Encaps (push outer IPv6 + SRH) */
+	if (best->action == RTL_PE_SRV6_ACT_ENCAP) {
+		u32 sc = best->sid_count;
+		u32 srh_len = 8U + sc * 16U;
+		u32 inner_len = pkt_len - 14U;
+		u32 out_wire = 14U + 40U + srh_len + inner_len;
+		volatile u8 *out = (volatile u8 *)(buf_va + RTL_PE_DMA_HDR_LEN);
+		u8 saved_mac[12];
+
+		if (!sc || sc > 2U || out_wire + RTL_PE_DMA_HDR_LEN > RTL_PE_SLOT_SIZE) {
+			shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
+			return -1;
+		}
+		for (i = 0; i < 12U; i++)
+			saved_mac[i] = pkt[i];
+		pe_copy_bytes(tmp, pkt + 14U, inner_len);
+
+		if (pe_mac_nonzero(best->outer_dmac))
+			pe_copy_bytes(out, best->outer_dmac, 6U);
+		else
+			for (i = 0; i < 6U; i++)
+				out[i] = saved_mac[i];
+		if (pe_mac_nonzero(best->outer_smac))
+			pe_copy_bytes(out + 6U, best->outer_smac, 6U);
+		else
+			for (i = 0; i < 6U; i++)
+				out[6U + i] = saved_mac[6U + i];
+		wr_be16(out + 12U, PE_ETH_P_IPV6);
+
+		/* Outer IPv6 header (40B at out + 14) */
+		out[14] = 0x60U;
+		out[15] = 0U;
+		out[16] = 0U;
+		out[17] = 0U;
+		wr_be16(out + 18U, (u16)(srh_len + inner_len));
+		out[20] = 43U; /* Routing Header */
+		out[21] = 64U; /* Hop Limit */
+		pe_copy_bytes(out + 22U, best->outer_src, 16U);
+		pe_copy_bytes(out + 38U, best->sid[sc - 1U], 16U);
+
+		/* SRH at out + 54 */
+		out[54] = 41U; /* inner IPv6 */
+		out[55] = (u8)(sc * 2U);
+		out[56] = 4U; /* SRH type */
+		out[57] = (u8)(sc - 1U); /* Segments Left */
+		out[58] = (u8)(sc - 1U); /* Last Entry */
+		out[59] = 0U;
+		out[60] = 0U;
+		out[61] = 0U;
+		for (i = 0; i < sc; i++)
+			pe_copy_bytes(out + 62U + i * 16U, best->sid[i], 16U);
+
+		pe_copy_bytes(out + 54U + srh_len, tmp, inner_len);
+		best->packets = best->packets + 1U;
+		*out_hdr_va = buf_va;
+		*out_hdr_pa = buf_pa;
+		*out_len = out_wire;
+		*out_ldpid = best->out_ldpid;
+		return 1;
+	}
+
+	/* Action 3: SRv6 End.DX6 / End.DX4 Decap */
+	if (best->action == RTL_PE_SRV6_ACT_DECAP) {
+		u32 off = 54U;
+		u8 nh = pkt[20];
+		u32 inner_len;
+		u8 saved_mac[12];
+		volatile u8 *out = (volatile u8 *)(buf_va + RTL_PE_DMA_HDR_LEN);
+
+		if (nh == 43U) {
+			u32 srh_len;
+
+			if (pkt_len < off + 8U) {
+				shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
+				return -1;
+			}
+			srh_len = ((u32)pkt[off + 1U] + 1U) * 8U;
+			nh = pkt[off];
+			off += srh_len;
+		}
+		if ((nh != 41U && nh != 4U) || off >= pkt_len) {
+			shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
+			return -1;
+		}
+		inner_len = pkt_len - off;
+		for (i = 0; i < 12U; i++)
+			saved_mac[i] = pkt[i];
+		pe_copy_bytes(tmp, pkt + off, inner_len);
+
+		if (pe_mac_nonzero(best->outer_dmac))
+			pe_copy_bytes(out, best->outer_dmac, 6U);
+		else
+			for (i = 0; i < 6U; i++)
+				out[i] = saved_mac[i];
+		if (pe_mac_nonzero(best->outer_smac))
+			pe_copy_bytes(out + 6U, best->outer_smac, 6U);
+		else
+			for (i = 0; i < 6U; i++)
+				out[6U + i] = saved_mac[6U + i];
+		wr_be16(out + 12U, (nh == 41U) ? PE_ETH_P_IPV6 : PE_ETH_P_IP);
+		pe_copy_bytes(out + 14U, tmp, inner_len);
+
+		best->packets = best->packets + 1U;
+		*out_hdr_va = buf_va;
+		*out_hdr_pa = buf_pa;
+		*out_len = 14U + inner_len;
+		*out_ldpid = best->out_ldpid;
+		return 1;
+	}
+
+	return 0;
+}
+
+/* ===================== Direct L3QM EPP_FIFO 4/5 RX Engine ===================== */
+
+static u32 dp_poll_direct_rx(volatile struct rtl_pe_shm *shm,
+			     volatile struct rtl_pe_dma_desc *dma_desc,
+			     volatile u32 *rx_track,
+			     volatile struct rtl_pe_ipsec_sa *ipsec_sas,
+			     volatile struct rtl_pe_srv6_rule *srv6_rules,
+			     struct pe_dp_state *dp, u32 vp_va,
+			     u32 core_id, u32 rx_pool_dma, u32 epp_va,
+			     u32 sc_va, u32 sc_pa, u32 tmp_va, u32 tmp_pa,
+			     u32 feature_mask, u32 direct_ldpid,
+			     u32 crypto_ok, u32 *feat_hit)
+{
+	u32 cpu_port = 4U + core_id;
+	u32 lspid = 0x14U + core_id;
+	u32 st = (pe_rd32(PE_QM_EPP_STATUS1_VA) >> (core_id * 8U)) & 0xffU;
+	u32 handled = 0;
+	int voq;
+
+	if (!st)
+		return 0;
+
+	for (voq = (int)PE_QM_VOQS - 1; voq >= 0 && handled < 16U; voq--) {
+		u32 voq_id = cpu_port * PE_QM_VOQS + (u32)voq;
+		u32 wr, full;
+
+		if (!(st & (1U << (u32)voq)))
+			continue;
+		wr = pe_rd32(PE_QM_EPP_WRPTR_VA(voq_id)) & PE_QM_RING_MASK;
+		full = (dp->rx_rd[voq] == wr) ? 1U : 0U;
+
+		while ((dp->rx_rd[voq] != wr || full) && handled < 16U) {
+			u32 cmd = pe_rd32(epp_va + ((u32)voq * PE_QM_RING_SIZE) +
+					  dp->rx_rd[voq]);
+			u32 eq = cmd & 0xfU;
+			u32 dma = cmd & ~0x7fU;
+			u32 pa_eq = dma | eq;
+			u32 next_rd = (dp->rx_rd[voq] + 8U) & PE_QM_RING_MASK;
+
+			full = 0U;
+			dp->rx_rd[voq] = (u16)next_rd;
+			pe_sync();
+			pe_wr32(PE_QM_EPP_RDPTR_VA(voq_id), next_rd);
+			handled++;
+
+			if ((cmd & PE_QM_CMD_VALID) != PE_QM_CMD_VALID ||
+			    dma < rx_pool_dma ||
+			    dma >= rx_pool_dma + RTL_PE_RX_POOL_BYTES) {
+				pe_qm_push(cpu_port, pa_eq);
+				shm->direct_rx_recycled = shm->direct_rx_recycled + 1U;
+				continue;
+			}
+
+			{
+				u32 buf_va = PE_RX_POOL_VA + (dma - rx_pool_dma);
+				volatile u8 *hptr = (volatile u8 *)(buf_va + RTL_PE_RX_HEADROOM);
+				u32 h0 = rd_be32(hptr);
+				u32 h1 = rd_be32(hptr + 4U);
+				u32 hdr = (h0 & 0x80000000U) ? 16U : 8U;
+				u32 pkt_len = (h1 >> 15) & 0x3fffU;
+				u32 pkt_off = RTL_PE_RX_HEADROOM + hdr;
+				u32 tx_hdr_va = buf_va + pkt_off - RTL_PE_DMA_HDR_LEN;
+				u32 tx_hdr_pa = dma + pkt_off - RTL_PE_DMA_HDR_LEN;
+				u32 tx_len = pkt_len;
+				u32 tx_ldpid = direct_ldpid;
+				u32 fbit = RTL_PE_FEAT_DIRECT_RX_BIT;
+				int res = 0;
+
+				if (h0 & 0x80000000U)
+					pkt_len = (pkt_len >= 8U) ? (pkt_len - 8U) : 0U;
+				if (pkt_len < 14U || pkt_off + pkt_len > RTL_PE_SLOT_SIZE) {
+					pe_qm_push(cpu_port, pa_eq);
+					shm->direct_rx_recycled = shm->direct_rx_recycled + 1U;
+					continue;
+				}
+				tx_len = pkt_len;
+
+				if ((feature_mask & RTL_PE_FEAT_IPSEC) && crypto_ok) {
+					res = pe_try_ipsec(shm, ipsec_sas,
+							   sc_va, sc_pa, tmp_va, tmp_pa,
+							   buf_va, dma, pkt_off, pkt_len,
+							   &tx_hdr_va, &tx_hdr_pa,
+							   &tx_len, &tx_ldpid);
+					if (res > 0)
+						fbit = RTL_PE_FEAT_IPSEC_BIT;
+				}
+				if (res == 0 && (feature_mask & RTL_PE_FEAT_SRV6)) {
+					res = pe_try_srv6(shm, srv6_rules,
+							  tmp_va, buf_va, dma,
+							  pkt_off, pkt_len,
+							  &tx_hdr_va, &tx_hdr_pa,
+							  &tx_len, &tx_ldpid);
+					if (res > 0)
+						fbit = RTL_PE_FEAT_SRV6_BIT;
+				}
+				if (res == 0 && (feature_mask & RTL_PE_FEAT_DIRECT_RX)) {
+					res = 1;
+					fbit = RTL_PE_FEAT_DIRECT_RX_BIT;
+				}
+
+				if (res <= 0) {
+					pe_qm_push(cpu_port, pa_eq);
+					shm->direct_rx_recycled = shm->direct_rx_recycled + 1U;
+					continue;
+				}
+
+				if (dp_submit_direct_dma(shm, dma_desc, rx_track, dp,
+							 vp_va, tx_hdr_va, tx_hdr_pa,
+							 tx_len, tx_ldpid, lspid,
+							 pa_eq) < 0) {
+					shm->feat[fbit].drops++;
+					pe_qm_push(cpu_port, pa_eq);
+					shm->direct_rx_recycled = shm->direct_rx_recycled + 1U;
+				} else {
+					shm->feat[fbit].packets++;
+					shm->feat[fbit].bytes += tx_len;
+					*feat_hit |= (1U << fbit);
+				}
+			}
+		}
+	}
+	return handled;
+}
+
 static void refresh_feature_flags(volatile struct rtl_pe_shm *shm,
-				  u32 feature_mask, u32 vp_ready)
+				  u32 feature_mask, u32 vp_ready,
+				  u32 rx_ready, u32 crypto_ok)
 {
 	u32 i;
 
@@ -982,6 +2005,13 @@ static void refresh_feature_flags(volatile struct rtl_pe_shm *shm,
 			f |= RTL_PE_FEAT_FLAG_ACTIVE;
 			if (vp_ready && (i == RTL_PE_FEAT_FQ_CODEL_BIT ||
 					 i == RTL_PE_FEAT_MCAST_BIT))
+				f |= RTL_PE_FEAT_FLAG_HW_BOUND;
+			if (vp_ready && rx_ready &&
+			    (i == RTL_PE_FEAT_DIRECT_RX_BIT ||
+			     i == RTL_PE_FEAT_SRV6_BIT))
+				f |= RTL_PE_FEAT_FLAG_HW_BOUND;
+			if (vp_ready && rx_ready && crypto_ok &&
+			    i == RTL_PE_FEAT_IPSEC_BIT)
 				f |= RTL_PE_FEAT_FLAG_HW_BOUND;
 		}
 		shm->feat[i].flags = f;
@@ -998,8 +2028,22 @@ pe_main(volatile struct rtl_pe_shm *shm)
 		(volatile struct rtl_pe_tx_desc *)((u32)shm + (RTL_PE_TX_RING_OFF - RTL_PE_MAILBOX_OFF));
 	volatile u32 *free_ring =
 		(volatile u32 *)((u32)shm + (RTL_PE_FREE_RING_OFF - RTL_PE_MAILBOX_OFF));
+	volatile struct rtl_pe_ipsec_sa *ipsec_sas =
+		(volatile struct rtl_pe_ipsec_sa *)((u32)shm + (RTL_PE_IPSEC_SA_OFF - RTL_PE_MAILBOX_OFF));
+	volatile struct rtl_pe_srv6_rule *srv6_rules =
+		(volatile struct rtl_pe_srv6_rule *)((u32)shm + (RTL_PE_SRV6_TBL_OFF - RTL_PE_MAILBOX_OFF));
+	volatile u32 *rx_track =
+		(volatile u32 *)((u32)shm + (RTL_PE_RX_TRACK_OFF - RTL_PE_MAILBOX_OFF));
+	u32 epp_va = (u32)shm + (RTL_PE_EPP_RING_OFF - RTL_PE_MAILBOX_OFF);
+	u32 sc_va = (u32)shm + (RTL_PE_CRYPTO_SCRATCH_OFF - RTL_PE_MAILBOX_OFF);
+	u32 tmp_va = (u32)shm + (RTL_PE_CRYPTO_TMP_OFF - RTL_PE_MAILBOX_OFF);
+	u32 pe_dma = shm->pe_dma;
+	u32 sc_pa = pe_dma + RTL_PE_CRYPTO_SCRATCH_OFF;
+	u32 tmp_pa = pe_dma + RTL_PE_CRYPTO_TMP_OFF;
 
 	struct pe_dp_state dp;
+	u32 core_id = shm->core_id & 1U;
+	u32 cpu_port = 4U + core_id;
 	u32 prid = read_cp0_prid();
 	u32 pe_clk = shm->pe_clk_hz ? shm->pe_clk_hz : 800000000U;
 	u32 feature_mask = shm->feature_mask & RTL_PE_FEAT_VALID_MASK;
@@ -1011,6 +2055,11 @@ pe_main(volatile struct rtl_pe_shm *shm)
 	u32 vp_va = (vp_id < 12U) ? PE_DMA_VP_BASE(vp_id) : 0U;
 	u32 pool_dma = shm->pool_dma;
 	u32 pool_va = pool_dma ? (PE_POOL_KSEG1_BASE | (pool_dma & 0xfffffU)) : 0U;
+	u32 rx_pool_dma = shm->rx_pool_dma;
+	u32 rx_ready = shm->rx_ready;
+	u32 direct_ldpid = shm->direct_rx_ldpid ? (shm->direct_rx_ldpid & 0x3fU) : 0x19U;
+	u32 crypto_armed = shm->crypto_armed;
+	u32 crypto_ok = 0U;
 	u32 fq_rate_kbps = shm->fq_rate_kbps;
 	u32 fq_target_ns, fq_interval_ns, fq_quantum, fq_limit, fq_ecn;
 	u32 mcast_rate_kbps = shm->mcast_rate_kbps;
@@ -1027,6 +2076,20 @@ pe_main(volatile struct rtl_pe_shm *shm)
 
 		dp.dma_head = hw_rd;
 		dp.dma_tail = hw_rd;
+	}
+	if (rx_ready && rx_pool_dma) {
+		for (i = 0; i < PE_QM_VOQS; i++)
+			dp.rx_rd[i] = (u16)(pe_rd32(PE_QM_EPP_RDPTR_VA(cpu_port * PE_QM_VOQS + i)) &
+					    PE_QM_RING_MASK);
+	}
+	if (crypto_armed && pe_dma) {
+		u32 rev = pe_rd32(PE_CRYPTO_VA + PE_CR_REV);
+
+		shm->crypto_rev = rev;
+		if (rev == PE_CR_REV_EXPECT) {
+			pe_crypto_hw_init();
+			crypto_ok = 1U;
+		}
 	}
 
 	fq_target_ns = (shm->fq_target_us ? shm->fq_target_us : 5000U) * 1000U;
@@ -1057,7 +2120,8 @@ pe_main(volatile struct rtl_pe_shm *shm)
 		shm->feat[i].drops = 0;
 		shm->feat[i].ecn_marks = 0;
 	}
-	refresh_feature_flags(shm, feature_mask, vp_ready && vp_va && pool_va);
+	refresh_feature_flags(shm, feature_mask, vp_ready && vp_va && pool_va,
+			      rx_ready && rx_pool_dma, crypto_ok);
 
 	shm->abi_version = RTL_PE_ABI_VERSION;
 	shm->fw_version = PE_FW_VERSION;
@@ -1073,12 +2137,15 @@ pe_main(volatile struct rtl_pe_shm *shm)
 	shm->free_prod = 0;
 	shm->dma_tx_head = dp.dma_head;
 	shm->dma_tx_tail = dp.dma_tail;
+	shm->direct_rx_recycled = 0;
+	shm->crypto_ops = 0;
+	shm->crypto_errs = 0;
 	shm->state = 1; /* running */
 	pe_sync();
 
 	log_puts(shm, ring, "PE");
-	log_u32(shm, ring, shm->core_id);
-	log_puts(shm, ring, " Taroko v2 prid=");
+	log_u32(shm, ring, core_id);
+	log_puts(shm, ring, " Taroko v3 prid=");
 	log_hex32(shm, ring, prid);
 	log_puts(shm, ring, " clk=");
 	log_u32(shm, ring, pe_clk / 1000000U);
@@ -1086,12 +2153,10 @@ pe_main(volatile struct rtl_pe_shm *shm)
 	log_hex32(shm, ring, feature_mask);
 	log_puts(shm, ring, " vp=");
 	log_u32(shm, ring, vp_id);
-	if (vp_ready && vp_va) {
-		log_puts(shm, ring, " rd=");
-		log_u32(shm, ring, dp.dma_head);
-		log_puts(shm, ring, " dmactrl=");
-		log_hex32(shm, ring, pe_rd32(PE_DMA_BASE_VA + PE_DMA_CTRL_OFF));
-	}
+	log_puts(shm, ring, " rx=");
+	log_u32(shm, ring, rx_ready);
+	log_puts(shm, ring, " cr=");
+	log_u32(shm, ring, crypto_ok);
 	log_putc(shm, ring, '\n');
 
 	/* Publish magic last so host observes fully initialized SHM */
@@ -1117,9 +2182,9 @@ pe_main(volatile struct rtl_pe_shm *shm)
 					pe_idle_pause(50U);
 				}
 			}
-			dp_reset_queues(shm, free_ring, &dp, 1);
+			dp_reset_queues(shm, free_ring, rx_track, &dp, cpu_port, 1);
 			log_puts(shm, ring, "PE");
-			log_u32(shm, ring, shm->core_id);
+			log_u32(shm, ring, core_id);
 			log_puts(shm, ring, " clean stop ack\n");
 			shm->state = 2;
 			pe_sync();
@@ -1129,9 +2194,10 @@ pe_main(volatile struct rtl_pe_shm *shm)
 				__asm__ volatile("nop");
 		}
 
-		/* 2. Hot-apply live feature_mask & shaper / CoDel params (zero reboot) */
+		/* 2. Hot-apply live feature_mask, shaper / CoDel, Direct-RX & Crypto handover */
 		if (shm->cmd_seq != last_cmd_seq) {
 			u32 new_seq = shm->cmd_seq;
+			u32 new_crypto = shm->crypto_armed;
 
 			feature_mask = shm->feature_mask & RTL_PE_FEAT_VALID_MASK;
 			fq_rate_kbps = shm->fq_rate_kbps;
@@ -1153,10 +2219,29 @@ pe_main(volatile struct rtl_pe_shm *shm)
 				fq_limit = 224U;
 			fq_ecn = shm->fq_ecn;
 			mcast_rate_kbps = shm->mcast_rate_kbps;
+			direct_ldpid = shm->direct_rx_ldpid & 0x3fU;
+			rx_ready = shm->rx_ready;
 			dp.fq_tb_valid = 0;
 			dp.mcast_tb_valid = 0;
 
-			refresh_feature_flags(shm, feature_mask, vp_ready && vp_va && pool_va);
+			if (new_crypto && !crypto_armed && pe_dma) {
+				u32 rev = pe_rd32(PE_CRYPTO_VA + PE_CR_REV);
+
+				shm->crypto_rev = rev;
+				if (rev == PE_CR_REV_EXPECT) {
+					pe_crypto_hw_init();
+					crypto_ok = 1U;
+				} else {
+					crypto_ok = 0U;
+				}
+			} else if (!new_crypto) {
+				crypto_ok = 0U;
+			}
+			crypto_armed = new_crypto;
+
+			refresh_feature_flags(shm, feature_mask,
+					      vp_ready && vp_va && pool_va,
+					      rx_ready && rx_pool_dma, crypto_ok);
 			for (i = 0; i < RTL_PE_FEAT_MAX; i++) {
 				if (!(feature_mask & (1U << i))) {
 					shm->feat[i].util_permille = 0;
@@ -1171,17 +2256,17 @@ pe_main(volatile struct rtl_pe_shm *shm)
 			did_work = 1;
 
 			log_puts(shm, ring, "PE");
-			log_u32(shm, ring, shm->core_id);
+			log_u32(shm, ring, core_id);
 			log_puts(shm, ring, " cfg seq=");
 			log_u32(shm, ring, new_seq);
 			log_puts(shm, ring, " mask=");
 			log_hex32(shm, ring, feature_mask);
-			log_puts(shm, ring, " rate=");
-			log_u32(shm, ring, fq_rate_kbps);
+			log_puts(shm, ring, " cr=");
+			log_u32(shm, ring, crypto_ok);
 			log_putc(shm, ring, '\n');
 		}
 
-		/* 3. Handle DMA VP arm / reset notification */
+		/* 3. Handle DMA VP / L3QM Direct-RX arm / reset notification */
 		if (shm->dp_seq != last_dp_seq) {
 			u32 new_dp = shm->dp_seq;
 
@@ -1190,8 +2275,10 @@ pe_main(volatile struct rtl_pe_shm *shm)
 			vp_va = (vp_id < 12U) ? PE_DMA_VP_BASE(vp_id) : 0U;
 			pool_dma = shm->pool_dma;
 			pool_va = pool_dma ? (PE_POOL_KSEG1_BASE | (pool_dma & 0xfffffU)) : 0U;
+			rx_pool_dma = shm->rx_pool_dma;
+			rx_ready = shm->rx_ready;
+			direct_ldpid = shm->direct_rx_ldpid & 0x3fU;
 
-			/* Host already reset tx_prod/free_cons and freed in-flight slots. */
 			dp_init(&dp);
 			if (vp_ready && vp_va) {
 				u32 hw_rd = pe_rd32(vp_va + PE_DMA_VP_READ_OFF) & RTL_PE_DMA_MASK;
@@ -1199,13 +2286,20 @@ pe_main(volatile struct rtl_pe_shm *shm)
 				dp.dma_head = hw_rd;
 				dp.dma_tail = hw_rd;
 			}
+			if (rx_ready && rx_pool_dma) {
+				for (i = 0; i < PE_QM_VOQS; i++)
+					dp.rx_rd[i] = (u16)(pe_rd32(PE_QM_EPP_RDPTR_VA(cpu_port * PE_QM_VOQS + i)) &
+							    PE_QM_RING_MASK);
+			}
 			shm->tx_cons = 0;
 			shm->free_prod = 0;
 			shm->dma_tx_head = dp.dma_head;
 			shm->dma_tx_tail = dp.dma_tail;
 			shm->feat[RTL_PE_FEAT_FQ_CODEL_BIT].qdepth = 0;
 			shm->feat[RTL_PE_FEAT_MCAST_BIT].qdepth = 0;
-			refresh_feature_flags(shm, feature_mask, vp_ready && vp_va && pool_va);
+			refresh_feature_flags(shm, feature_mask,
+					      vp_ready && vp_va && pool_va,
+					      rx_ready && rx_pool_dma, crypto_ok);
 
 			last_dp_seq = new_dp;
 			shm->dp_ack_seq = new_dp;
@@ -1213,21 +2307,17 @@ pe_main(volatile struct rtl_pe_shm *shm)
 			did_work = 1;
 
 			log_puts(shm, ring, "PE");
-			log_u32(shm, ring, shm->core_id);
+			log_u32(shm, ring, core_id);
 			log_puts(shm, ring, " dp seq=");
 			log_u32(shm, ring, new_dp);
-			log_puts(shm, ring, " ready=");
+			log_puts(shm, ring, " vp=");
 			log_u32(shm, ring, vp_ready);
-			if (vp_ready && vp_va) {
-				log_puts(shm, ring, " rd=");
-				log_u32(shm, ring, dp.dma_head);
-				log_puts(shm, ring, " dmactrl=");
-				log_hex32(shm, ring, pe_rd32(PE_DMA_BASE_VA + PE_DMA_CTRL_OFF));
-			}
+			log_puts(shm, ring, " rx=");
+			log_u32(shm, ring, rx_ready);
 			log_putc(shm, ring, '\n');
 		}
 
-		/* 4. On-demand host <-> PE verification burst */
+		/* 4. On-demand host <-> PE verification burst (FNV-1a CRC or HW Crypto KAT) */
 		if (shm->test_seq != last_test_seq) {
 			u32 tseq = shm->test_seq;
 			u32 t0 = read_hw_ns();
@@ -1236,10 +2326,15 @@ pe_main(volatile struct rtl_pe_shm *shm)
 			u32 crc = 0;
 			u32 dt;
 
-			if (len > sizeof(shm->test_buf))
-				len = sizeof(shm->test_buf);
-			if (shm->test_cmd == RTL_PE_TEST_PING_CRC && len && iter)
-				crc = pe_fnv1a(shm->test_buf, len, iter);
+			if (shm->test_cmd == RTL_PE_TEST_CRYPTO_KAT) {
+				if (shm->crypto_armed && pe_dma)
+					crc = pe_crypto_run_kat(shm, sc_va, sc_pa);
+			} else if (shm->test_cmd == RTL_PE_TEST_PING_CRC) {
+				if (len > sizeof(shm->test_buf))
+					len = sizeof(shm->test_buf);
+				if (len && iter)
+					crc = pe_fnv1a(shm->test_buf, len, iter);
+			}
 
 			dt = delta_hw_ns(read_hw_ns(), t0);
 			win_busy += dt;
@@ -1252,28 +2347,43 @@ pe_main(volatile struct rtl_pe_shm *shm)
 			did_work = 1;
 		}
 
-		/* 5. Real HW Data Plane: reclaim -> ingest -> service mcast -> service fq_codel */
+		/* 5. Real HW Data Plane: reclaim -> direct-RX -> Host TX -> mcast -> fq_codel */
 		if (vp_ready && vp_va && pool_va) {
 			u32 has_tx = (shm->tx_prod != dp.tx_cons);
 			u32 has_dma = (dp.dma_head != dp.dma_tail);
 			u32 has_q = (dp.fq_total_q || dp.mcast_qlen);
+			u32 has_rx = (rx_ready && rx_pool_dma &&
+				      (feature_mask & (RTL_PE_FEAT_DIRECT_RX |
+						       RTL_PE_FEAT_IPSEC |
+						       RTL_PE_FEAT_SRV6))) ?
+				     ((pe_rd32(PE_QM_EPP_STATUS1_VA) >> (core_id * 8U)) & 0xffU) : 0U;
 
-			if (has_tx || has_dma || has_q) {
+			if (has_tx || has_dma || has_q || has_rx) {
 				u32 t0 = read_hw_ns();
-				u32 rx_n = 0, mc_n = 0, fq_n = 0, rec_n = 0;
+				u32 rx_n = 0, drx_n = 0, mc_n = 0, fq_n = 0, rec_n = 0;
+				u32 drx_hit = 0U;
 
 				if (has_dma)
-					rec_n = dp_reclaim_dma(shm, free_ring, &dp, vp_va);
+					rec_n = dp_reclaim_dma(shm, free_ring, rx_track,
+							       &dp, vp_va, cpu_port);
+				if (has_rx)
+					drx_n = dp_poll_direct_rx(shm, dma_desc, rx_track,
+								  ipsec_sas, srv6_rules,
+								  &dp, vp_va, core_id,
+								  rx_pool_dma, epp_va,
+								  sc_va, sc_pa, tmp_va, tmp_pa,
+								  feature_mask, direct_ldpid,
+								  crypto_ok, &drx_hit);
 				if (has_tx)
 					rx_n = dp_drain_tx_ring(shm, tx_ring, free_ring, &dp,
 								pool_va, feature_mask,
 								fq_limit, fq_quantum, t0);
 				if (dp.mcast_qlen)
-					mc_n = dp_service_mcast(shm, dma_desc, &dp, vp_va,
+					mc_n = dp_service_mcast(shm, dma_desc, rx_track, &dp, vp_va,
 								pool_dma, mcast_rate_kbps, t0);
 				if (dp.fq_total_q)
-					fq_n = dp_service_fq_codel(shm, dma_desc, free_ring, &dp,
-								   vp_va, pool_dma, pool_va,
+					fq_n = dp_service_fq_codel(shm, dma_desc, free_ring, rx_track,
+								   &dp, vp_va, pool_dma, pool_va,
 								   fq_rate_kbps, fq_target_ns,
 								   fq_interval_ns, fq_quantum,
 								   fq_ecn, t0);
@@ -1281,7 +2391,7 @@ pe_main(volatile struct rtl_pe_shm *shm)
 				shm->feat[RTL_PE_FEAT_FQ_CODEL_BIT].qdepth = dp.fq_total_q;
 				shm->feat[RTL_PE_FEAT_MCAST_BIT].qdepth = dp.mcast_qlen;
 
-				if (rx_n || mc_n || fq_n || rec_n) {
+				if (rx_n || drx_n || mc_n || fq_n || rec_n) {
 					u32 dt = delta_hw_ns(read_hw_ns(), t0);
 
 					win_busy += dt;
@@ -1289,6 +2399,12 @@ pe_main(volatile struct rtl_pe_shm *shm)
 						feat_busy[RTL_PE_FEAT_MCAST_BIT] += dt;
 					if (fq_n || rx_n)
 						feat_busy[RTL_PE_FEAT_FQ_CODEL_BIT] += dt;
+					if (drx_hit & RTL_PE_FEAT_IPSEC)
+						feat_busy[RTL_PE_FEAT_IPSEC_BIT] += dt;
+					if (drx_hit & RTL_PE_FEAT_SRV6)
+						feat_busy[RTL_PE_FEAT_SRV6_BIT] += dt;
+					if (drx_hit & RTL_PE_FEAT_DIRECT_RX)
+						feat_busy[RTL_PE_FEAT_DIRECT_RX_BIT] += dt;
 					did_work = 1;
 				}
 			}

@@ -14,6 +14,7 @@
 #include <linux/firmware.h>
 #include <linux/hrtimer.h>
 #include <linux/if_ether.h>
+#include <linux/inet.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kobject.h>
@@ -39,8 +40,11 @@
 #include <linux/workqueue.h>
 
 #include <linux/soc/realtek/rtl9617c-pe-abi.h>
-#ifdef RTL9617C_PE_HAS_NI_TX_HOOK
+#if defined(RTL9617C_PE_HAS_NI_TX_HOOK) || defined(RTL9617C_PE_HAS_QM_RX)
 #include "rtl9617c_ni.h"
+#endif
+#ifdef RTL9617C_PE_HAS_CRYPTO_HANDOVER
+#include <linux/soc/realtek/rtl9617c-crypto.h>
 #endif
 
 #define RTL_PE_NUM_CORES		2
@@ -118,15 +122,19 @@ struct rtl_pe_core {
 	dma_addr_t dma;
 	void *pool;
 	dma_addr_t pool_dma;
+	void *rx_pool;
+	dma_addr_t rx_pool_dma;
 	bool hw_saved;
 	bool configured;
 	bool clk_gated;
+	bool rx_ready;
+	bool crypto_owned;
 
 	u32 reset_saved;
 	u32 sram_saved;
 	u32 glb_saved;
 	u32 atu_staging[8];
-	u32 atu_entries[6][7];
+	u32 atu_entries[8][7];
 
 	enum rtl_pe_state state;
 	u32 mode;
@@ -156,7 +164,7 @@ struct rtl_pe_core {
 	u64 dp_tx_enq;
 	u64 dp_tx_bypass;
 
-	/* User-tunable AQM / shaper settings */
+	/* User-tunable AQM / shaper / direct-RX settings */
 	u32 fq_rate_kbps;
 	u32 fq_target_us;
 	u32 fq_interval_us;
@@ -164,6 +172,11 @@ struct rtl_pe_core {
 	u32 fq_limit;
 	u32 fq_ecn;
 	u32 mcast_rate_kbps;
+	u32 direct_rx_ldpid;
+
+	/* Persistent shadow tables synced into coherent PE SHM */
+	struct rtl_pe_ipsec_sa ipsec_sas[RTL_PE_IPSEC_SA_MAX];
+	struct rtl_pe_srv6_rule srv6_rules[RTL_PE_SRV6_RULE_MAX];
 };
 
 struct rtl_pe_ctrl {
@@ -208,6 +221,26 @@ static inline struct rtl_pe_dma_desc *pe_dma_ring(struct rtl_pe_core *pe)
 static inline const char *pe_log_buf(struct rtl_pe_core *pe)
 {
 	return pe->mem ? (const char *)((u8 *)pe->mem + RTL_PE_LOG_OFF) : NULL;
+}
+
+static inline struct rtl_pe_ipsec_sa *pe_ipsec_sas(struct rtl_pe_core *pe)
+{
+	return pe->mem ? (struct rtl_pe_ipsec_sa *)((u8 *)pe->mem + RTL_PE_IPSEC_SA_OFF) : NULL;
+}
+
+static inline struct rtl_pe_srv6_rule *pe_srv6_rules(struct rtl_pe_core *pe)
+{
+	return pe->mem ? (struct rtl_pe_srv6_rule *)((u8 *)pe->mem + RTL_PE_SRV6_TBL_OFF) : NULL;
+}
+
+static inline u32 *pe_rx_track(struct rtl_pe_core *pe)
+{
+	return pe->mem ? (u32 *)((u8 *)pe->mem + RTL_PE_RX_TRACK_OFF) : NULL;
+}
+
+static inline void *pe_epp_ring(struct rtl_pe_core *pe)
+{
+	return pe->mem ? (void *)((u8 *)pe->mem + RTL_PE_EPP_RING_OFF) : NULL;
 }
 
 static void rtl_pe_read_clks(struct rtl_pe_ctrl *ctrl, u32 *pe_hz, u32 *peaxi_hz)
@@ -308,7 +341,7 @@ static int rtl_pe_hw_save_once(struct rtl_pe_core *pe)
 		return -EBUSY;
 	}
 
-	for (idx = 0; idx < 6; idx++) {
+	for (idx = 0; idx < 8; idx++) {
 		ret = rtl_pe_atu_cmd(pe, (pe->atu_staging[0] & 0xff) | (idx << 24) | BIT(30));
 		if (ret)
 			return ret;
@@ -503,6 +536,113 @@ static void rtl_pe_dma_vp_disarm_locked(struct rtl_pe_core *pe)
 	       dma + TAURUS_DMA_SS_CTRL);
 }
 
+static int rtl_pe_rx_arm_locked(struct rtl_pe_core *pe)
+{
+#ifdef RTL9617C_PE_HAS_QM_RX
+	int ret;
+
+	if (pe->mode != RTL_PE_MODE_OFFLOAD || !pe->mem) {
+		pe->rx_ready = false;
+		return 0;
+	}
+
+	if (!pe->rx_pool) {
+		pe->rx_pool = dma_alloc_coherent(pe->ctrl->dev,
+						 RTL_PE_RX_POOL_BYTES,
+						 &pe->rx_pool_dma, GFP_KERNEL);
+		if (!pe->rx_pool)
+			return -ENOMEM;
+		if (upper_32_bits(pe->rx_pool_dma) ||
+		    !IS_ALIGNED(pe->rx_pool_dma, RTL_PE_RX_POOL_BYTES)) {
+			dev_err(pe->ctrl->dev,
+				"pe%u RX pool DMA %pad invalid 32-bit/1M align\n",
+				pe->id, &pe->rx_pool_dma);
+			dma_free_coherent(pe->ctrl->dev, RTL_PE_RX_POOL_BYTES,
+					  pe->rx_pool, pe->rx_pool_dma);
+			pe->rx_pool = NULL;
+			pe->rx_pool_dma = 0;
+			return -EINVAL;
+		}
+	}
+
+	memset(pe_rx_track(pe), 0, RTL_PE_DMA_ENTRIES * sizeof(u32));
+	memset(pe_epp_ring(pe), 0, RTL_PE_EPP_RING_BYTES);
+	dma_wmb();
+
+	ret = rtl9617c_ni_pe_rx_setup(pe->id, pe->rx_pool_dma,
+				      RTL_PE_RX_POOL_BYTES,
+				      pe->dma + RTL_PE_EPP_RING_OFF);
+	if (ret) {
+		dev_warn(pe->ctrl->dev,
+			 "pe%u L3QM direct-RX setup deferred/failed: %d\n",
+			 pe->id, ret);
+		pe->rx_ready = false;
+		return ret;
+	}
+	pe->rx_ready = true;
+	return 0;
+#else
+	pe->rx_ready = false;
+	return 0;
+#endif
+}
+
+static void rtl_pe_rx_disarm_locked(struct rtl_pe_core *pe)
+{
+#ifdef RTL9617C_PE_HAS_QM_RX
+	if (pe->rx_ready) {
+		rtl9617c_ni_pe_rx_teardown(pe->id);
+		pe->rx_ready = false;
+	}
+#else
+	pe->rx_ready = false;
+#endif
+}
+
+static int rtl_pe_crypto_acquire_locked(struct rtl_pe_core *pe)
+{
+#ifdef RTL9617C_PE_HAS_CRYPTO_HANDOVER
+	struct rtl_pe_core *other = &pe->ctrl->cores[pe->id ^ 1U];
+	unsigned long clk_hz = 0;
+	u32 rev = 0;
+	int ret;
+
+	if (pe->crypto_owned)
+		return 0;
+	if (other->crypto_owned)
+		return -EBUSY;
+
+	ret = rtk_crypto_pe_acquire(&rev, &clk_hz);
+	if (ret) {
+		dev_warn(pe->ctrl->dev, "pe%u crypto acquire failed: %d\n",
+			 pe->id, ret);
+		return ret;
+	}
+	pe->crypto_owned = true;
+	dev_info(pe->ctrl->dev,
+		 "pe%u acquired HW crypto engine 0x90500000 (rev=0x%08x clk=%lu MHz)\n",
+		 pe->id, rev, clk_hz / 1000000UL);
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static void rtl_pe_crypto_release_locked(struct rtl_pe_core *pe)
+{
+#ifdef RTL9617C_PE_HAS_CRYPTO_HANDOVER
+	if (pe->crypto_owned) {
+		rtk_crypto_pe_release();
+		pe->crypto_owned = false;
+		dev_info(pe->ctrl->dev,
+			 "pe%u released HW crypto engine back to ARM Linux\n",
+			 pe->id);
+	}
+#else
+	pe->crypto_owned = false;
+#endif
+}
+
 static void rtl_pe_update_routes_locked(struct rtl_pe_ctrl *ctrl)
 {
 	struct rtl_pe_core *fq = NULL, *mc = NULL;
@@ -669,12 +809,19 @@ static int rtl_pe_push_dp_reset_locked(struct rtl_pe_core *pe)
 
 	rtl_pe_dp_reset_host_rings(pe);
 	rtl_pe_dma_vp_arm_locked(pe);
+	if (!pe->rx_ready && pe->rx_pool && pe->mode == RTL_PE_MODE_OFFLOAD)
+		rtl_pe_rx_arm_locked(pe);
+	else if (pe->rx_ready && pe->mem)
+		memset(pe_rx_track(pe), 0, RTL_PE_DMA_ENTRIES * sizeof(u32));
 
 	seq = ++pe->dp_seq;
 	WRITE_ONCE(shm->dma_vp_id, pe->dma_vp_id);
 	WRITE_ONCE(shm->dma_vp_ready, pe->dma_vp_ready ? 1U : 0U);
 	WRITE_ONCE(shm->pool_dma, lower_32_bits(pe->pool_dma));
 	WRITE_ONCE(shm->pool_slots, pe->pool ? RTL_PE_POOL_SLOTS : 0U);
+	WRITE_ONCE(shm->rx_pool_dma, lower_32_bits(pe->rx_pool_dma));
+	WRITE_ONCE(shm->rx_ready, pe->rx_ready ? 1U : 0U);
+	WRITE_ONCE(shm->direct_rx_ldpid, pe->direct_rx_ldpid);
 	dma_wmb();
 	WRITE_ONCE(shm->dp_seq, seq);
 	dma_wmb();
@@ -765,6 +912,9 @@ static void rtl_pe_hw_stop_locked(struct rtl_pe_core *pe, bool power_down_clk)
 		pe->configured = false;
 	}
 
+	rtl_pe_rx_disarm_locked(pe);
+	rtl_pe_crypto_release_locked(pe);
+
 	if (power_down_clk && pe->hw_saved)
 		rtl_pe_set_clk_pd(pe, true);
 
@@ -784,7 +934,7 @@ static void rtl_pe_hw_restore_locked(struct rtl_pe_core *pe)
 	rtl_pe_set_clk_pd(pe, false);
 	udelay(20);
 
-	for (idx = 0; idx < 6; idx++) {
+	for (idx = 0; idx < 8; idx++) {
 		for (i = 0; i < 7; i++)
 			writel(pe->atu_entries[idx][i], pe->atu + 4 + i * 4);
 		rtl_pe_atu_cmd(pe, (pe->atu_staging[0] & 0xff) | (idx << 24) | BIT(31));
@@ -812,13 +962,13 @@ static bool rtl_pe_fw_name_valid(const char *name)
 
 static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 {
-	static const u32 atu_in[6]  = { 0x1fc0, 0x1000, 0x1100, 0x1200, 0x1300, 0x0fc0 };
-	static const u32 atu_out_wfo[6] = { 0, 0xf430, 0xa040, 0xb040, 0xf700, 0 };
+	static const u32 atu_in[8]      = { 0x1fc0, 0x1000, 0x1100, 0x1200, 0x1300, 0x0fc0, 0x1400, 0x1500 };
+	static const u32 atu_out_wfo[8] = { 0, 0xf430, 0xa040, 0xb040, 0xf700, 0, 0, 0 };
 	const struct firmware *fw = NULL;
 	struct rtl_pe_shm *shm;
-	u32 mbox_va, pe_hz, peaxi_hz, magic, w0, w1, e0, e1;
+	u32 mbox_va, pe_hz, peaxi_hz, magic, w0, w1, e0, e1, atu_en;
 	void __iomem *bist;
-	unsigned int idx, i;
+	unsigned int idx, i, atu_cnt;
 	int ret;
 
 	if (pe->state == RTL_PE_RUNNING)
@@ -868,16 +1018,26 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 		}
 	}
 
+	/* Acquire exclusive HW crypto engine if IPsec feature is requested */
+	if (pe->mode != RTL_PE_MODE_WIFI_WFO &&
+	    (pe->feature_mask & RTL_PE_FEAT_IPSEC)) {
+		ret = rtl_pe_crypto_acquire_locked(pe);
+		if (ret && ret != -EOPNOTSUPP)
+			return ret;
+	}
+
 	ret = request_firmware(&fw, pe->fw_name, pe->ctrl->dev);
 	if (ret) {
 		dev_err(pe->ctrl->dev, "pe%u firmware '%s' load failed: %d\n",
 			pe->id, pe->fw_name, ret);
+		rtl_pe_crypto_release_locked(pe);
 		return ret;
 	}
 	if (fw->size < 0x404 || fw->size > RTL_PE_IMEM_MAX) {
 		dev_err(pe->ctrl->dev, "pe%u firmware size %zu invalid (0x404..0x%x)\n",
 			pe->id, fw->size, RTL_PE_IMEM_MAX);
 		release_firmware(fw);
+		rtl_pe_crypto_release_locked(pe);
 		return -EINVAL;
 	}
 
@@ -892,10 +1052,12 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 	writel(readl(bist) & ~TAURUS_BIST_PE_SRAM_BIT, bist);
 	readl(bist);
 
-	/* Prepare coherent memory: zero full 128 KiB, copy IMEM firmware */
+	/* Prepare coherent memory: zero full 128 KiB, copy IMEM firmware & shadow tables */
 	memset(pe->mem, 0, RTL_PE_MEM_SIZE);
 	memcpy(pe->mem, fw->data, fw->size);
 	release_firmware(fw);
+	memcpy(pe_ipsec_sas(pe), pe->ipsec_sas, sizeof(pe->ipsec_sas));
+	memcpy(pe_srv6_rules(pe), pe->srv6_rules, sizeof(pe->srv6_rules));
 
 	/*
 	 * Patch the 4 mailbox immediate instructions (lui/ori $a0 at 0x00/0x04
@@ -917,11 +1079,13 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 	put_unaligned_le32(e1 | (mbox_va & 0xffffU), (u8 *)pe->mem + 0x384);
 
 	rtl_pe_dp_reset_host_rings(pe);
-	if (pe->mode != RTL_PE_MODE_WIFI_WFO)
+	if (pe->mode != RTL_PE_MODE_WIFI_WFO) {
 		rtl_pe_dma_vp_arm_locked(pe);
-	else {
+		(void)rtl_pe_rx_arm_locked(pe);
+	} else {
 		pe->dma_vp_id = 0xffU;
 		pe->dma_vp_ready = false;
+		pe->rx_ready = false;
 	}
 
 	rtl_pe_read_clks(pe->ctrl, &pe_hz, &peaxi_hz);
@@ -933,6 +1097,7 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 	shm->cmd_seq = ++pe->cmd_seq;
 	shm->dp_seq = ++pe->dp_seq;
 	shm->stop_req = 0;
+	shm->pe_dma = lower_32_bits(pe->dma);
 	shm->dma_vp_id = pe->dma_vp_id;
 	shm->dma_vp_ready = pe->dma_vp_ready ? 1U : 0U;
 	shm->pool_dma = lower_32_bits(pe->pool_dma);
@@ -944,11 +1109,19 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 	shm->fq_limit = pe->fq_limit;
 	shm->fq_ecn = pe->fq_ecn;
 	shm->mcast_rate_kbps = pe->mcast_rate_kbps;
+	shm->rx_pool_dma = lower_32_bits(pe->rx_pool_dma);
+	shm->rx_ready = pe->rx_ready ? 1U : 0U;
+	shm->direct_rx_ldpid = pe->direct_rx_ldpid;
+	shm->crypto_armed = pe->crypto_owned ? 1U : 0U;
 	dma_wmb();
 
-	/* Program all 6 ATU translation windows */
-	for (idx = 0; idx < 6; idx++) {
+	/* Program ATU translation windows (6 for WFO, 8 for Offload: +RX pool & Crypto) */
+	atu_cnt = (pe->mode == RTL_PE_MODE_WIFI_WFO) ? 6U : 8U;
+	atu_en = (pe->mode == RTL_PE_MODE_WIFI_WFO) ? 0x3fU :
+		 (pe->rx_pool ? 0xffU : 0xbfU);
+	for (idx = 0; idx < atu_cnt; idx++) {
 		bool is_code = (idx == 0 || idx == 5);
+		u32 mask = (is_code || idx == 7) ? 0xffffU : 0xfff0U;
 		u32 out;
 
 		if (is_code)
@@ -957,19 +1130,25 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 			out = ((u32)pe->pool_dma >> 16) & 0xfff0U;
 		else if (pe->mode != RTL_PE_MODE_WIFI_WFO && idx == 3)
 			out = ((u32)pe->dma >> 16) & 0xfff0U;
+		else if (idx == 6)
+			out = pe->rx_pool ? (((u32)pe->rx_pool_dma >> 16) & 0xfff0U) : 0U;
+		else if (idx == 7)
+			out = 0x9050U;
 		else
 			out = atu_out_wfo[idx];
 
 		writel(atu_in[idx], pe->atu + 4);
-		writel(is_code ? 0xffffU : 0xfff0U, pe->atu + 8);
+		writel(mask, pe->atu + 8);
 		writel(out, pe->atu + 12);
 		for (i = 3; i < 7; i++)
 			writel(pe->atu_entries[0][i], pe->atu + 4 + i * 4);
-		ret = rtl_pe_atu_cmd(pe, (pe->atu_staging[0] & 0xff) | 0x3fU |
+		ret = rtl_pe_atu_cmd(pe, (pe->atu_staging[0] & 0xff) | atu_en |
 				     (idx << 24) | BIT(31));
 		if (ret) {
 			dev_err(pe->ctrl->dev, "pe%u ATU[%u] write timeout\n", pe->id, idx);
 			rtl_pe_dma_vp_disarm_locked(pe);
+			rtl_pe_rx_disarm_locked(pe);
+			rtl_pe_crypto_release_locked(pe);
 			rtl_pe_set_clk_pd(pe, true);
 			return ret;
 		}
@@ -1010,11 +1189,12 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 	rtl_pe_update_routes_locked(pe->ctrl);
 
 	dev_info(pe->ctrl->dev,
-		 "pe%u online: fw=%s prid=0x%08x clk=%u MHz axi=%u MHz dma=%pad pool=%pad vp=%u(%s,rd=%u) mask=0x%x\n",
+		 "pe%u online: fw=%s prid=0x%08x clk=%u MHz axi=%u MHz dma=%pad pool=%pad rx=%pad(%s) vp=%u(%s,rd=%u) crypto=%u mask=0x%x\n",
 		 pe->id, pe->fw_name, READ_ONCE(shm->cp0_prid),
 		 pe_hz / 1000000U, peaxi_hz / 1000000U, &pe->dma, &pe->pool_dma,
+		 &pe->rx_pool_dma, pe->rx_ready ? "ready" : "off",
 		 pe->dma_vp_id, pe->dma_vp_ready ? "ready" : "wait-ni",
-		 pe->dma_vp_rd_init, pe->feature_mask);
+		 pe->dma_vp_rd_init, pe->crypto_owned ? 1U : 0U, pe->feature_mask);
 
 	schedule_delayed_work(&pe->ctrl->wdt_work,
 			      msecs_to_jiffies(RTL_PE_WDT_INTERVAL_MS));
@@ -1040,6 +1220,10 @@ static int rtl_pe_push_config_locked(struct rtl_pe_core *pe)
 	shm->fq_limit = pe->fq_limit;
 	shm->fq_ecn = pe->fq_ecn;
 	shm->mcast_rate_kbps = pe->mcast_rate_kbps;
+	shm->direct_rx_ldpid = pe->direct_rx_ldpid;
+	shm->crypto_armed = (pe->crypto_owned &&
+			     (pe->feature_mask & RTL_PE_FEAT_IPSEC)) ? 1U : 0U;
+	shm->rx_ready = pe->rx_ready ? 1U : 0U;
 	dma_wmb();
 	shm->cmd_seq = seq;
 	dma_wmb();
@@ -1272,6 +1456,7 @@ static ssize_t feature_mask_show(struct rtl_pe_core *pe, char *buf)
 static ssize_t feature_mask_store(struct rtl_pe_core *pe, const char *buf, size_t count)
 {
 	u32 mask;
+	bool want_crypto, release_after = false;
 	int ret;
 
 	ret = kstrtou32(buf, 0, &mask);
@@ -1281,9 +1466,29 @@ static ssize_t feature_mask_store(struct rtl_pe_core *pe, const char *buf, size_
 		return -EINVAL;
 
 	mutex_lock(&pe->ctrl->lock);
+	want_crypto = (pe->mode == RTL_PE_MODE_OFFLOAD) &&
+		      !!(mask & RTL_PE_FEAT_IPSEC);
+
+	if (pe->state == RTL_PE_RUNNING) {
+		if (want_crypto && !pe->crypto_owned) {
+			ret = rtl_pe_crypto_acquire_locked(pe);
+			if (ret && ret != -EOPNOTSUPP) {
+				mutex_unlock(&pe->ctrl->lock);
+				return ret;
+			}
+		} else if (!want_crypto && pe->crypto_owned) {
+			release_after = true;
+		}
+	}
+
 	pe->feature_mask = mask;
 	if (pe->state == RTL_PE_RUNNING)
 		ret = rtl_pe_push_config_locked(pe);
+	else
+		ret = 0;
+
+	if (release_after)
+		rtl_pe_crypto_release_locked(pe);
 	mutex_unlock(&pe->ctrl->lock);
 	return ret ? ret : count;
 }
@@ -1319,6 +1524,10 @@ static ssize_t stats_show(struct rtl_pe_core *pe, char *buf)
 	len += sysfs_emit_at(buf, len, "fq_limit=%u\n", pe->fq_limit);
 	len += sysfs_emit_at(buf, len, "fq_ecn=%u\n", pe->fq_ecn);
 	len += sysfs_emit_at(buf, len, "mcast_rate_kbps=%u\n", pe->mcast_rate_kbps);
+	len += sysfs_emit_at(buf, len, "rx_ready=%u\n", pe->rx_ready ? 1U : 0U);
+	len += sysfs_emit_at(buf, len, "rx_pool_dma=0x%08x\n", lower_32_bits(pe->rx_pool_dma));
+	len += sysfs_emit_at(buf, len, "direct_rx_ldpid=%u\n", pe->direct_rx_ldpid);
+	len += sysfs_emit_at(buf, len, "crypto_owned=%u\n", pe->crypto_owned ? 1U : 0U);
 
 	if (shm && pe->state == RTL_PE_RUNNING) {
 		dma_rmb();
@@ -1336,6 +1545,11 @@ static ssize_t stats_show(struct rtl_pe_core *pe, char *buf)
 		len += sysfs_emit_at(buf, len, "util_permille=%u\n", READ_ONCE(shm->util_permille));
 		len += sysfs_emit_at(buf, len, "dma_tx_head=%u\n", READ_ONCE(shm->dma_tx_head));
 		len += sysfs_emit_at(buf, len, "dma_tx_tail=%u\n", READ_ONCE(shm->dma_tx_tail));
+		len += sysfs_emit_at(buf, len, "direct_rx_recycled=%u\n", READ_ONCE(shm->direct_rx_recycled));
+		len += sysfs_emit_at(buf, len, "crypto_armed=%u\n", READ_ONCE(shm->crypto_armed));
+		len += sysfs_emit_at(buf, len, "crypto_rev=0x%08x\n", READ_ONCE(shm->crypto_rev));
+		len += sysfs_emit_at(buf, len, "crypto_ops=%u\n", READ_ONCE(shm->crypto_ops));
+		len += sysfs_emit_at(buf, len, "crypto_errs=%u\n", READ_ONCE(shm->crypto_errs));
 		len += sysfs_emit_at(buf, len, "test_crc=0x%08x\n", READ_ONCE(shm->test_crc));
 		len += sysfs_emit_at(buf, len, "test_cycles=%u\n", READ_ONCE(shm->test_cycles));
 
@@ -1412,9 +1626,67 @@ static u32 rtl_pe_fnv1a(const u8 *data, u32 len, u32 iter)
 static ssize_t selftest_store(struct rtl_pe_core *pe, const char *buf, size_t count)
 {
 	struct rtl_pe_shm *shm;
-	u32 iter, seq, ack, got_crc, expect_crc, cyc;
+	u32 iter, seq, ack, got_crc, expect_crc, cyc, rev;
 	unsigned int i;
+	bool temp_crypto = false;
 	int ret;
+
+	if (sysfs_streq(buf, "crypto")) {
+		mutex_lock(&pe->ctrl->lock);
+		shm = pe_shm(pe);
+		if (pe->state != RTL_PE_RUNNING || !shm ||
+		    pe->mode != RTL_PE_MODE_OFFLOAD) {
+			mutex_unlock(&pe->ctrl->lock);
+			return -ENODEV;
+		}
+		if (!pe->crypto_owned) {
+			ret = rtl_pe_crypto_acquire_locked(pe);
+			if (ret) {
+				mutex_unlock(&pe->ctrl->lock);
+				return ret;
+			}
+			temp_crypto = true;
+		}
+
+		seq = ++pe->test_seq;
+		shm->crypto_armed = 1U;
+		shm->test_cmd = RTL_PE_TEST_CRYPTO_KAT;
+		shm->test_len = 0;
+		shm->test_iter = 1;
+		dma_wmb();
+		shm->test_seq = seq;
+		dma_wmb();
+
+		ret = read_poll_timeout(READ_ONCE, ack, ack == seq, 200,
+					2000000, false, shm->test_ack_seq);
+		dma_rmb();
+		got_crc = READ_ONCE(shm->test_crc);
+		rev = READ_ONCE(shm->crypto_rev);
+		cyc = READ_ONCE(shm->test_cycles);
+
+		if (temp_crypto) {
+			shm->crypto_armed = 0U;
+			dma_wmb();
+			(void)rtl_pe_push_config_locked(pe);
+			rtl_pe_crypto_release_locked(pe);
+		}
+		mutex_unlock(&pe->ctrl->lock);
+
+		if (ret) {
+			dev_err(pe->ctrl->dev, "pe%u crypto KAT timeout\n", pe->id);
+			return -ETIMEDOUT;
+		}
+		if (got_crc != 1U || rev != 0x20200104U) {
+			dev_err(pe->ctrl->dev,
+				"pe%u crypto KAT FAIL: res=%u rev=0x%08x\n",
+				pe->id, got_crc, rev);
+			return -EIO;
+		}
+		dev_info(pe->ctrl->dev,
+			 "pe%u crypto KAT PASS: rev=0x%08x cycles=%u ns\n",
+			 pe->id, rev, cyc);
+		return count;
+	}
 
 	ret = kstrtou32(buf, 0, &iter);
 	if (ret || iter == 0 || iter > 50000)
@@ -1460,6 +1732,338 @@ static ssize_t selftest_store(struct rtl_pe_core *pe, const char *buf, size_t co
 
 	dev_info(pe->ctrl->dev, "pe%u selftest PASS: iter=%u len=256 crc=0x%08x cycles=%u\n",
 		 pe->id, iter, got_crc, cyc);
+	return count;
+}
+
+static int rtl_pe_split_tokens(char *s, char **tok, int max_tok)
+{
+	int n = 0;
+	char *p;
+
+	while (n < max_tok) {
+		while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')
+			s++;
+		if (!*s)
+			break;
+		p = s;
+		while (*s && *s != ' ' && *s != '\t' && *s != '\n' && *s != '\r')
+			s++;
+		if (*s)
+			*s++ = '\0';
+		tok[n++] = p;
+	}
+	return n;
+}
+
+static ssize_t ipsec_sa_show(struct rtl_pe_core *pe, char *buf)
+{
+	struct rtl_pe_ipsec_sa *hw;
+	unsigned int i;
+	int len = 0;
+
+	mutex_lock(&pe->ctrl->lock);
+	hw = pe_ipsec_sas(pe);
+	for (i = 0; i < RTL_PE_IPSEC_SA_MAX; i++) {
+		struct rtl_pe_ipsec_sa *sa = &pe->ipsec_sas[i];
+		u32 pkts, seq;
+
+		if (!(sa->flags & RTL_PE_SA_F_ACTIVE))
+			continue;
+		if (hw && pe->state == RTL_PE_RUNNING) {
+			dma_rmb();
+			pkts = READ_ONCE(hw[i].packets);
+			seq = READ_ONCE(hw[i].seq);
+		} else {
+			pkts = sa->packets;
+			seq = sa->seq;
+		}
+		len += sysfs_emit_at(buf, len,
+				     "sa[%u] dir=%s mode=%s spi=0x%08x seq=%u src=%pI4 dst=%pI4 ldpid=%u keybits=%u pkts=%u dmac=%pM smac=%pM\n",
+				     i,
+				     (sa->flags & RTL_PE_SA_F_ENCRYPT) ? "enc" : "dec",
+				     (sa->flags & RTL_PE_SA_F_GCM) ? "gcm" : "cbc",
+				     sa->spi, seq, &sa->src_ip, &sa->dst_ip,
+				     sa->out_ldpid, sa->keylen * 8U, pkts,
+				     sa->outer_dmac, sa->outer_smac);
+	}
+	mutex_unlock(&pe->ctrl->lock);
+	return len;
+}
+
+static ssize_t ipsec_sa_store(struct rtl_pe_core *pe, const char *buf, size_t count)
+{
+	char tmp[320];
+	char *tok[12];
+	struct rtl_pe_ipsec_sa sa;
+	struct rtl_pe_ipsec_sa *hw;
+	size_t len, klen;
+	u32 idx, spi, ldpid;
+	u8 ip_b[4];
+	int n, ret;
+
+	len = min(count, sizeof(tmp) - 1);
+	memcpy(tmp, buf, len);
+	tmp[len] = '\0';
+	n = rtl_pe_split_tokens(tmp, tok, ARRAY_SIZE(tok));
+	if (n < 1)
+		return -EINVAL;
+
+	if (!strcmp(tok[0], "flush")) {
+		mutex_lock(&pe->ctrl->lock);
+		memset(pe->ipsec_sas, 0, sizeof(pe->ipsec_sas));
+		hw = pe_ipsec_sas(pe);
+		if (hw) {
+			memset(hw, 0, sizeof(pe->ipsec_sas));
+			dma_wmb();
+		}
+		mutex_unlock(&pe->ctrl->lock);
+		return count;
+	}
+
+	if (!strcmp(tok[0], "del")) {
+		if (n != 2 || kstrtou32(tok[1], 0, &idx) ||
+		    idx >= RTL_PE_IPSEC_SA_MAX)
+			return -EINVAL;
+		mutex_lock(&pe->ctrl->lock);
+		memset(&pe->ipsec_sas[idx], 0, sizeof(sa));
+		hw = pe_ipsec_sas(pe);
+		if (hw) {
+			WRITE_ONCE(hw[idx].flags, 0U);
+			dma_wmb();
+			memset(&hw[idx], 0, sizeof(sa));
+			dma_wmb();
+		}
+		mutex_unlock(&pe->ctrl->lock);
+		return count;
+	}
+
+	/* add <idx> <enc|dec> <gcm|cbc> <spi_hex> <src_v4> <dst_v4> <ldpid> <key_hex> [salt_hex] [dmac] [smac] */
+	if (strcmp(tok[0], "add") || n < 9)
+		return -EINVAL;
+	if (kstrtou32(tok[1], 0, &idx) || idx >= RTL_PE_IPSEC_SA_MAX)
+		return -EINVAL;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.flags = RTL_PE_SA_F_ACTIVE;
+	if (!strcmp(tok[2], "enc"))
+		sa.flags |= RTL_PE_SA_F_ENCRYPT;
+	else if (strcmp(tok[2], "dec"))
+		return -EINVAL;
+
+	if (!strcmp(tok[3], "gcm"))
+		sa.flags |= RTL_PE_SA_F_GCM;
+	else if (strcmp(tok[3], "cbc"))
+		return -EINVAL;
+
+	ret = kstrtou32(tok[4], 16, &spi);
+	if (ret || !spi)
+		return -EINVAL;
+	sa.spi = spi;
+	sa.seq = 1U;
+
+	if (!in4_pton(tok[5], -1, ip_b, -1, NULL))
+		return -EINVAL;
+	memcpy(&sa.src_ip, ip_b, 4);
+	if (!in4_pton(tok[6], -1, ip_b, -1, NULL))
+		return -EINVAL;
+	memcpy(&sa.dst_ip, ip_b, 4);
+
+	if (kstrtou32(tok[7], 0, &ldpid) || ldpid > 63U)
+		return -EINVAL;
+	sa.out_ldpid = ldpid;
+
+	klen = strlen(tok[8]);
+	if (klen != 32 && klen != 48 && klen != 64)
+		return -EINVAL;
+	if (hex2bin(sa.key, tok[8], klen / 2))
+		return -EINVAL;
+	sa.keylen = (u32)(klen / 2);
+
+	if (n >= 10 && strcmp(tok[9], "-")) {
+		if (strlen(tok[9]) != 8 || hex2bin(sa.salt, tok[9], 4))
+			return -EINVAL;
+	}
+	if (n >= 11 && strcmp(tok[10], "-")) {
+		if (!mac_pton(tok[10], sa.outer_dmac))
+			return -EINVAL;
+	}
+	if (n >= 12 && strcmp(tok[11], "-")) {
+		if (!mac_pton(tok[11], sa.outer_smac))
+			return -EINVAL;
+	}
+
+	mutex_lock(&pe->ctrl->lock);
+	pe->ipsec_sas[idx] = sa;
+	hw = pe_ipsec_sas(pe);
+	if (hw) {
+		WRITE_ONCE(hw[idx].flags, 0U);
+		dma_wmb();
+		memcpy(&hw[idx], &sa, sizeof(sa));
+		dma_wmb();
+		WRITE_ONCE(hw[idx].flags, sa.flags);
+		dma_wmb();
+	}
+	mutex_unlock(&pe->ctrl->lock);
+	return count;
+}
+
+static const char *rtl_pe_srv6_act_name(u32 act)
+{
+	switch (act) {
+	case RTL_PE_SRV6_ACT_END:   return "end";
+	case RTL_PE_SRV6_ACT_ENCAP: return "encap";
+	case RTL_PE_SRV6_ACT_DECAP: return "decap";
+	default:                    return "none";
+	}
+}
+
+static ssize_t srv6_rule_show(struct rtl_pe_core *pe, char *buf)
+{
+	struct rtl_pe_srv6_rule *hw;
+	unsigned int i;
+	int len = 0;
+
+	mutex_lock(&pe->ctrl->lock);
+	hw = pe_srv6_rules(pe);
+	for (i = 0; i < RTL_PE_SRV6_RULE_MAX; i++) {
+		struct rtl_pe_srv6_rule *r = &pe->srv6_rules[i];
+		u32 pkts;
+
+		if (!r->active)
+			continue;
+		if (hw && pe->state == RTL_PE_RUNNING) {
+			dma_rmb();
+			pkts = READ_ONCE(hw[i].packets);
+		} else {
+			pkts = r->packets;
+		}
+		len += sysfs_emit_at(buf, len,
+				     "rule[%u] act=%s dst=%pI6c/%u ldpid=%u sids=%u pkts=%u src=%pI6c sid0=%pI6c sid1=%pI6c dmac=%pM smac=%pM\n",
+				     i, rtl_pe_srv6_act_name(r->action),
+				     r->match_dst, r->prefix_len, r->out_ldpid,
+				     r->sid_count, pkts, r->outer_src,
+				     r->sid[0], r->sid[1],
+				     r->outer_dmac, r->outer_smac);
+	}
+	mutex_unlock(&pe->ctrl->lock);
+	return len;
+}
+
+static ssize_t srv6_rule_store(struct rtl_pe_core *pe, const char *buf, size_t count)
+{
+	char tmp[384];
+	char *tok[11];
+	char *slash;
+	struct rtl_pe_srv6_rule r;
+	struct rtl_pe_srv6_rule *hw;
+	size_t len;
+	u32 idx, plen = 128U, ldpid;
+	int n;
+
+	len = min(count, sizeof(tmp) - 1);
+	memcpy(tmp, buf, len);
+	tmp[len] = '\0';
+	n = rtl_pe_split_tokens(tmp, tok, ARRAY_SIZE(tok));
+	if (n < 1)
+		return -EINVAL;
+
+	if (!strcmp(tok[0], "flush")) {
+		mutex_lock(&pe->ctrl->lock);
+		memset(pe->srv6_rules, 0, sizeof(pe->srv6_rules));
+		hw = pe_srv6_rules(pe);
+		if (hw) {
+			memset(hw, 0, sizeof(pe->srv6_rules));
+			dma_wmb();
+		}
+		mutex_unlock(&pe->ctrl->lock);
+		return count;
+	}
+
+	if (!strcmp(tok[0], "del")) {
+		if (n != 2 || kstrtou32(tok[1], 0, &idx) ||
+		    idx >= RTL_PE_SRV6_RULE_MAX)
+			return -EINVAL;
+		mutex_lock(&pe->ctrl->lock);
+		memset(&pe->srv6_rules[idx], 0, sizeof(r));
+		hw = pe_srv6_rules(pe);
+		if (hw) {
+			WRITE_ONCE(hw[idx].active, 0U);
+			dma_wmb();
+			memset(&hw[idx], 0, sizeof(r));
+			dma_wmb();
+		}
+		mutex_unlock(&pe->ctrl->lock);
+		return count;
+	}
+
+	/* add <idx> <end|encap|decap> <dst_v6>[/<plen>] <ldpid> [src_v6] [sid0] [sid1] [dmac] [smac] */
+	if (strcmp(tok[0], "add") || n < 5)
+		return -EINVAL;
+	if (kstrtou32(tok[1], 0, &idx) || idx >= RTL_PE_SRV6_RULE_MAX)
+		return -EINVAL;
+
+	memset(&r, 0, sizeof(r));
+	r.active = 1U;
+	if (!strcmp(tok[2], "end"))
+		r.action = RTL_PE_SRV6_ACT_END;
+	else if (!strcmp(tok[2], "encap"))
+		r.action = RTL_PE_SRV6_ACT_ENCAP;
+	else if (!strcmp(tok[2], "decap"))
+		r.action = RTL_PE_SRV6_ACT_DECAP;
+	else
+		return -EINVAL;
+
+	slash = strchr(tok[3], '/');
+	if (slash) {
+		*slash++ = '\0';
+		if (kstrtou32(slash, 10, &plen) || plen > 128U)
+			return -EINVAL;
+	}
+	if (!in6_pton(tok[3], -1, r.match_dst, -1, NULL))
+		return -EINVAL;
+	r.prefix_len = plen;
+
+	if (kstrtou32(tok[4], 0, &ldpid) || ldpid > 63U)
+		return -EINVAL;
+	r.out_ldpid = ldpid;
+
+	if (n >= 6 && strcmp(tok[5], "-")) {
+		if (!in6_pton(tok[5], -1, r.outer_src, -1, NULL))
+			return -EINVAL;
+	}
+	if (n >= 7 && strcmp(tok[6], "-")) {
+		if (!in6_pton(tok[6], -1, r.sid[0], -1, NULL))
+			return -EINVAL;
+		r.sid_count = 1U;
+	}
+	if (n >= 8 && strcmp(tok[7], "-")) {
+		if (!in6_pton(tok[7], -1, r.sid[1], -1, NULL))
+			return -EINVAL;
+		r.sid_count = 2U;
+	}
+	if (n >= 9 && strcmp(tok[8], "-")) {
+		if (!mac_pton(tok[8], r.outer_dmac))
+			return -EINVAL;
+	}
+	if (n >= 10 && strcmp(tok[9], "-")) {
+		if (!mac_pton(tok[9], r.outer_smac))
+			return -EINVAL;
+	}
+	if (r.action == RTL_PE_SRV6_ACT_ENCAP && !r.sid_count)
+		return -EINVAL;
+
+	mutex_lock(&pe->ctrl->lock);
+	pe->srv6_rules[idx] = r;
+	hw = pe_srv6_rules(pe);
+	if (hw) {
+		WRITE_ONCE(hw[idx].active, 0U);
+		dma_wmb();
+		memcpy(&hw[idx], &r, sizeof(r));
+		dma_wmb();
+		WRITE_ONCE(hw[idx].active, 1U);
+		dma_wmb();
+	}
+	mutex_unlock(&pe->ctrl->lock);
 	return count;
 }
 
@@ -1520,6 +2124,8 @@ PE_ATTR_RW(feature_mask);
 PE_ATTR_RO(stats);
 PE_ATTR_RO(log);
 PE_ATTR_WO(selftest);
+PE_ATTR_RW(ipsec_sa);
+PE_ATTR_RW(srv6_rule);
 PE_U32_ATTR(fq_rate_kbps, fq_rate_kbps, 0U, 10000000U);
 PE_U32_ATTR(fq_target_us, fq_target_us, 100U, 100000U);
 PE_U32_ATTR(fq_interval_us, fq_interval_us, 1000U, 400000U);
@@ -1527,6 +2133,7 @@ PE_U32_ATTR(fq_quantum, fq_quantum, 256U, 9000U);
 PE_U32_ATTR(fq_limit, fq_limit, 16U, 224U);
 PE_U32_ATTR(fq_ecn, fq_ecn, 0U, 1U);
 PE_U32_ATTR(mcast_rate_kbps, mcast_rate_kbps, 0U, 10000000U);
+PE_U32_ATTR(direct_rx_ldpid, direct_rx_ldpid, 0U, 63U);
 
 static struct attribute *pe_core_attrs[] = {
 	&pe_attr_state.attr,
@@ -1537,6 +2144,8 @@ static struct attribute *pe_core_attrs[] = {
 	&pe_attr_stats.attr,
 	&pe_attr_log.attr,
 	&pe_attr_selftest.attr,
+	&pe_attr_ipsec_sa.attr,
+	&pe_attr_srv6_rule.attr,
 	&pe_attr_fq_rate_kbps.attr,
 	&pe_attr_fq_target_us.attr,
 	&pe_attr_fq_interval_us.attr,
@@ -1544,6 +2153,7 @@ static struct attribute *pe_core_attrs[] = {
 	&pe_attr_fq_limit.attr,
 	&pe_attr_fq_ecn.attr,
 	&pe_attr_mcast_rate_kbps.attr,
+	&pe_attr_direct_rx_ldpid.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(pe_core);
@@ -1660,6 +2270,7 @@ static int rtl_pe_probe(struct platform_device *pdev)
 		pe->fq_quantum = 1514U;
 		pe->fq_limit = 224U;
 		pe->fq_ecn = 1U;
+		pe->direct_rx_ldpid = 0x19U; /* default: re-inject into L3FE */
 		strscpy(pe->fw_name, RTL_PE_DEFAULT_FW, sizeof(pe->fw_name));
 
 		pe->atu = devm_ioremap(&pdev->dev,
@@ -1741,6 +2352,12 @@ static void rtl_pe_remove(struct platform_device *pdev)
 	WRITE_ONCE(g_pe_ctrl, NULL);
 
 	for (i = 0; i < RTL_PE_NUM_CORES; i++) {
+		if (ctrl->cores[i].rx_pool) {
+			dma_free_coherent(ctrl->dev, RTL_PE_RX_POOL_BYTES,
+					  ctrl->cores[i].rx_pool,
+					  ctrl->cores[i].rx_pool_dma);
+			ctrl->cores[i].rx_pool = NULL;
+		}
 		if (ctrl->cores[i].pool) {
 			dma_free_coherent(ctrl->dev, RTL_PE_POOL_BYTES,
 					  ctrl->cores[i].pool, ctrl->cores[i].pool_dma);

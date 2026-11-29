@@ -23,24 +23,24 @@ export const FEATURES = [
 	{
 		id: 'ipsec',
 		bit: 1,
-		name: 'IPsec ESP Offload Framework',
-		desc: 'Framework reserved; the 0x90500000 crypto engine is managed by kernel rtk-taurus-crypto and encryption runs on ARMv8 AES-CE',
+		name: 'Hardware IPsec ESP Offload (PE + 0x90500000)',
+		desc: 'Zero-CPU IPsec ESP (AES-GCM-16 / AES-CBC) via L3QM Direct-RX (LDPID 0x14/0x15), exclusive ATU[7] 0x90500000 Crypto DMA, and DMA LSO VP TX',
 		module_title: 'VPN Hardware Offload',
 		module_url: 'admin/network/rtl9617c_vpn',
 		default_pe: 0,
-		hw_capable: false,
-		note: 'Status placeholder only (crypto runs on kernel ARMv8 AES-CE, not bound to PE DMA TX path)'
+		hw_capable: true,
+		note: 'Bound to L3QM EPP_FIFO 4/5 Direct-RX + ATU[7] 0x90500000 Crypto DMA + DMA LSO VP; ARM seamlessly falls back to ARMv8 AES-CE while PE holds the engine'
 	},
 	{
 		id: 'srv6',
 		bit: 2,
-		name: 'SRv6 / Variable Tunnel Header Framework',
-		desc: 'Framework reserved; variable-length SRv6 encapsulation is handled by the kernel network stack and FE flow entries',
+		name: 'Hardware SRv6 (End / H.Encaps / End.DX)',
+		desc: 'Zero-CPU IPv6 Segment Routing (End SL-decrement, H.Encaps SRH push, End.DX decap) via L3QM Direct-RX and DMA LSO VP direct TX',
 		module_title: 'VPN Hardware Offload',
 		module_url: 'admin/network/rtl9617c_vpn',
 		default_pe: 1,
-		hw_capable: false,
-		note: 'Status placeholder only (not currently bound to PE DMA TX path)'
+		hw_capable: true,
+		note: 'Bound to L3QM EPP_FIFO 4/5 Direct-RX and DMA LSO VP TX; match policies via L3 CLS TCAM redirect to pe0/pe1'
 	},
 	{
 		id: 'mcast',
@@ -52,17 +52,29 @@ export const FEATURES = [
 		default_pe: 1,
 		hw_capable: true,
 		note: 'Hooked into NI TX and DMA LSO VP direct-transmit engine; coexists with other wired offloads on the same core'
+	},
+	{
+		id: 'direct_rx',
+		bit: 4,
+		name: 'Direct ASIC RX Ring (L3QM EPP_FIFO 4/5)',
+		desc: 'Hardware zero-copy RX-to-TX inner loop (L3FE -> L3QM EPP_FIFO 4/5 -> PE0/PE1 -> DMA LSO VP) bypassing Cortex-A55 completely',
+		module_title: 'PE Coprocessor Dashboard',
+		module_url: 'admin/network/rtl9617c_pe',
+		default_pe: 0,
+		hw_capable: true,
+		note: 'LDPID 0x14 (PE0) / 0x15 (PE1) with dedicated 1 MiB non-ACE EQ3/13 & EQ14/15 pools; re-injects to L3FE (0x19) or configured egress LDPID'
 	}
 ];
 
 const PARAM_DEFAULTS = {
-	fq_rate_kbps:    { sec: 'fq_codel', opt: 'rate_kbps',   def: 0,      min: 0,    max: 10000000 },
-	fq_target_us:    { sec: 'fq_codel', opt: 'target_us',   def: 5000,   min: 100,  max: 100000 },
-	fq_interval_us:  { sec: 'fq_codel', opt: 'interval_us', def: 100000, min: 1000, max: 400000 },
-	fq_quantum:      { sec: 'fq_codel', opt: 'quantum',     def: 1514,   min: 256,  max: 9000 },
-	fq_limit:        { sec: 'fq_codel', opt: 'limit',       def: 224,    min: 16,   max: 224 },
-	fq_ecn:          { sec: 'fq_codel', opt: 'ecn',         def: 1,      min: 0,    max: 1 },
-	mcast_rate_kbps: { sec: 'mcast',    opt: 'rate_kbps',   def: 0,      min: 0,    max: 10000000 }
+	fq_rate_kbps:    { sec: 'fq_codel',  opt: 'rate_kbps',   def: 0,      min: 0,    max: 10000000 },
+	fq_target_us:    { sec: 'fq_codel',  opt: 'target_us',   def: 5000,   min: 100,  max: 100000 },
+	fq_interval_us:  { sec: 'fq_codel',  opt: 'interval_us', def: 100000, min: 1000, max: 400000 },
+	fq_quantum:      { sec: 'fq_codel',  opt: 'quantum',     def: 1514,   min: 256,  max: 9000 },
+	fq_limit:        { sec: 'fq_codel',  opt: 'limit',       def: 224,    min: 16,   max: 224 },
+	fq_ecn:          { sec: 'fq_codel',  opt: 'ecn',         def: 1,      min: 0,    max: 1 },
+	mcast_rate_kbps: { sec: 'mcast',     opt: 'rate_kbps',   def: 0,      min: 0,    max: 10000000 },
+	direct_rx_ldpid: { sec: 'direct_rx', opt: 'ldpid',       def: 25,     min: 0,    max: 63 }
 };
 
 function clamp_int(v, spec) {
@@ -201,6 +213,15 @@ function parse_stats(core_id) {
 		fq_limit: 224,
 		fq_ecn: 1,
 		mcast_rate_kbps: 0,
+		rx_ready: 0,
+		rx_pool_dma: '0x00000000',
+		direct_rx_ldpid: 25,
+		direct_rx_recycled: 0,
+		crypto_owned: 0,
+		crypto_armed: 0,
+		crypto_rev: '0x00000000',
+		crypto_ops: 0,
+		crypto_errs: 0,
 		feat_stats: {}
 	};
 	if (!raw)
@@ -212,7 +233,8 @@ function parse_stats(core_id) {
 			continue;
 		let k = m[1], v = m[2];
 		if (k == 'state' || k == 'mode' || k == 'cp0_prid' ||
-		    k == 'exc_cause' || k == 'exc_epc' || k == 'test_crc') {
+		    k == 'exc_cause' || k == 'exc_epc' || k == 'test_crc' ||
+		    k == 'rx_pool_dma' || k == 'crypto_rev') {
 			out[k] = v;
 		} else if (k == 'feature_mask') {
 			out.feature_mask = hex(v);
@@ -435,25 +457,85 @@ export function disable_all() {
 	return apply();
 }
 
-export function run_selftest(core_id, iter) {
+export function run_selftest(core_id, iter, mode) {
 	let c = int(core_id);
-	let n = int(iter || 5000);
 	if (c != 0 && c != 1)
 		return { ok: false, error: 'invalid core' };
+	let path = sprintf('%s/pe%d/selftest', SYS_ROOT, c);
+	if (mode == 'crypto' || iter == 'crypto') {
+		if (!write_str(path, 'crypto'))
+			return { ok: false, error: 'PE crypto KAT failed (ensure PE core is running and other PE does not hold crypto)' };
+		let st = parse_stats(c);
+		return {
+			ok: true,
+			core: c,
+			mode: 'crypto',
+			crypto_rev: st.crypto_rev,
+			cycles_ns: st.test_cycles,
+			util_permille: st.util_permille
+		};
+	}
+	let n = int(iter || 5000);
 	if (n < 100 || n > 30000)
 		n = 5000;
-	let path = sprintf('%s/pe%d/selftest', SYS_ROOT, c);
 	if (!write_str(path, sprintf('%d', n)))
 		return { ok: false, error: 'selftest failed (ensure PE core is running)' };
 	let st = parse_stats(c);
 	return {
 		ok: true,
 		core: c,
+		mode: 'crc',
 		iter: n,
 		crc: st.test_crc,
 		cycles_ns: st.test_cycles,
 		util_permille: st.util_permille
 	};
+}
+
+export function get_rules(core_id) {
+	let c = int(core_id);
+	if (c != 0 && c != 1)
+		return { ok: false, error: 'invalid core', ipsec_sas: [], srv6_rules: [] };
+	let sa_raw = fs.readfile(sprintf('%s/pe%d/ipsec_sa', SYS_ROOT, c)) || '';
+	let s6_raw = fs.readfile(sprintf('%s/pe%d/srv6_rule', SYS_ROOT, c)) || '';
+	let sas = [], s6s = [];
+	for (let line in split(sa_raw, '\n')) {
+		let s = trim(line);
+		if (s != '')
+			push(sas, s);
+	}
+	for (let line in split(s6_raw, '\n')) {
+		let s = trim(line);
+		if (s != '')
+			push(s6s, s);
+	}
+	return { ok: true, core: c, ipsec_sas: sas, srv6_rules: s6s };
+}
+
+export function write_ipsec_sa(core_id, cmd) {
+	let c = int(core_id);
+	let s = trim('' + (cmd || ''));
+	if ((c != 0 && c != 1) || s == '' || match(s, /[\r\n]/))
+		return { ok: false, error: 'invalid ipsec_sa command' };
+	if (!match(s, /^(add|del|flush)(\s+.*)?$/))
+		return { ok: false, error: 'command must start with add, del, or flush' };
+	let path = sprintf('%s/pe%d/ipsec_sa', SYS_ROOT, c);
+	if (!write_str(path, s))
+		return { ok: false, error: 'failed to program PE IPsec SA (check syntax and driver version)' };
+	return { ok: true, core: c };
+}
+
+export function write_srv6_rule(core_id, cmd) {
+	let c = int(core_id);
+	let s = trim('' + (cmd || ''));
+	if ((c != 0 && c != 1) || s == '' || match(s, /[\r\n]/))
+		return { ok: false, error: 'invalid srv6_rule command' };
+	if (!match(s, /^(add|del|flush)(\s+.*)?$/))
+		return { ok: false, error: 'command must start with add, del, or flush' };
+	let path = sprintf('%s/pe%d/srv6_rule', SYS_ROOT, c);
+	if (!write_str(path, s))
+		return { ok: false, error: 'failed to program PE SRv6 rule (check syntax and driver version)' };
+	return { ok: true, core: c };
 }
 
 export function get_log(core_id) {

@@ -31,7 +31,8 @@ return {
 				fq_quantum: 1514,
 				fq_limit: 224,
 				fq_ecn: 1,
-				mcast_rate_kbps: 0
+				mcast_rate_kbps: 0,
+				direct_rx_ldpid: 25
 			},
 			call: function(req) {
 				return pe.set_params(req.args);
@@ -49,9 +50,27 @@ return {
 			}
 		},
 		selftest: {
-			args: { core: 0, iter: 5000 },
+			args: { core: 0, iter: 5000, mode: 'crc' },
 			call: function(req) {
-				return pe.run_selftest(req.args.core, req.args.iter);
+				return pe.run_selftest(req.args.core, req.args.iter, req.args.mode);
+			}
+		},
+		get_rules: {
+			args: { core: 0 },
+			call: function(req) {
+				return pe.get_rules(req.args.core);
+			}
+		},
+		ipsec_sa: {
+			args: { core: 0, cmd: '' },
+			call: function(req) {
+				return pe.write_ipsec_sa(req.args.core, req.args.cmd);
+			}
+		},
+		srv6_rule: {
+			args: { core: 0, cmd: '' },
+			call: function(req) {
+				return pe.write_srv6_rule(req.args.core, req.args.cmd);
 			}
 		},
 		get_log: {
