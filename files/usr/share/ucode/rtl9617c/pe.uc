@@ -9,6 +9,10 @@ const FW_OFFLOAD = 'rtl9617c/pe-offload.bin';
 const FW_WFO_RADIO = 'rtl9617c/pe-radio.bin';
 const FW_WFO_LEGACY = 'rtl9617c/pe-wfo.bin';
 const FW_WFO = FW_WFO_RADIO;
+const MODULES_CONF = '/etc/modules.conf';
+const WFO_MOD_NAME = 'rtl9617c-wfo';
+const WFO_BEGIN_MARK = '# BEGIN rtl9617c-pe wfo-mode';
+const WFO_END_MARK = '# END rtl9617c-pe wfo-mode';
 
 export const FEATURES = [
 	{
@@ -245,6 +249,73 @@ function parse_pe_status(phy) {
 	return r;
 }
 
+function is_wfo_kmod_present() {
+	if (fs.stat('/etc/modules.d/61-rtl9617c-wfo'))
+		return true;
+	let rels = fs.lsdir('/lib/modules');
+	if (rels) {
+		for (let rel in rels) {
+			if (rel == '.' || rel == '..')
+				continue;
+			if (fs.stat('/lib/modules/' + rel + '/rtl9617c-wfo.ko'))
+				return true;
+		}
+	}
+	return false;
+}
+
+function is_wfo_boot_disabled() {
+	let raw = fs.readfile(MODULES_CONF);
+	if (!raw)
+		return false;
+	for (let line in split(raw, '\n')) {
+		let s = trim(line);
+		if (s == '' || substr(s, 0, 1) == '#')
+			continue;
+		if (match(s, /^blacklist[ \t]+rtl9617c[-_]wfo([ \t]|#|$)/))
+			return true;
+	}
+	return false;
+}
+
+function set_wfo_boot_disabled(disable) {
+	let raw = fs.readfile(MODULES_CONF);
+	if (raw == null)
+		raw = '# examples:\n# options mod1 option=val\n# blacklist mod2\n';
+
+	let kept = [];
+	let in_block = false;
+	for (let line in split(raw, '\n')) {
+		let s = trim(line);
+		if (s == WFO_BEGIN_MARK) {
+			in_block = true;
+			continue;
+		}
+		if (in_block) {
+			if (s == WFO_END_MARK)
+				in_block = false;
+			continue;
+		}
+		if (match(s, /^blacklist[ \t]+rtl9617c[-_]wfo([ \t]|#|$)/))
+			continue;
+		push(kept, line);
+	}
+
+	while (length(kept) > 0 && trim(kept[length(kept) - 1]) == '')
+		pop(kept);
+
+	if (disable) {
+		if (length(kept) > 0)
+			push(kept, '');
+		push(kept, WFO_BEGIN_MARK);
+		push(kept, 'blacklist ' + WFO_MOD_NAME);
+		push(kept, WFO_END_MARK);
+	}
+
+	let content = length(kept) > 0 ? (join('\n', kept) + '\n') : '';
+	return fs.writefile(MODULES_CONF, content) != null;
+}
+
 function detect_wireless() {
 	let phys = [];
 	let entries = fs.lsdir('/sys/class/ieee80211');
@@ -260,6 +331,8 @@ function detect_wireless() {
 	let has_legacy_fw = !!fs.access('/lib/firmware/' + FW_WFO_LEGACY, 'r');
 	let wfo_fw = has_radio_fw ? FW_WFO_RADIO : (has_legacy_fw ? FW_WFO_LEGACY : null);
 	let wfo_fw_present = has_radio_fw || has_legacy_fw;
+	let wfo_kmod_present = is_wfo_kmod_present();
+	let wfo_boot_enabled = wfo_kmod_present && !is_wfo_boot_disabled();
 
 	let pe_radio_cores = [];
 	for (let c = 0; c < 2; c++) {
@@ -280,13 +353,16 @@ function detect_wireless() {
 
 	let wfo_kernel_managed = (length(pe_radio_cores) > 0) || (active_radios > 0);
 	let wfo_active = (active_radios > 0) || (length(pe_radio_cores) > 0);
+	let wfo_available = (length(phys) > 0) && (wfo_kernel_managed || (wfo_fw_present && wfo_kmod_present));
 
 	return {
 		present: length(phys) > 0,
 		phys: phys,
 		wfo_fw: wfo_fw,
 		wfo_fw_present: wfo_fw_present,
-		wfo_available: (length(phys) > 0) && (wfo_fw_present || wfo_kernel_managed),
+		wfo_kmod_present: wfo_kmod_present,
+		wfo_boot_enabled: wfo_boot_enabled,
+		wfo_available: wfo_available,
 		wfo_kernel_managed: wfo_kernel_managed,
 		wfo_active: wfo_active,
 		pe_radio_cores: pe_radio_cores,
@@ -300,6 +376,9 @@ function load_cfg() {
 	let mode = cur.get('rtl9617c_pe', 'global', 'mode') || 'offload';
 	if (mode != 'off' && mode != 'offload' && mode != 'wifi_wfo')
 		mode = 'offload';
+	let last_wired_mode = cur.get('rtl9617c_pe', 'global', 'last_wired_mode') || 'offload';
+	if (last_wired_mode != 'off' && last_wired_mode != 'offload')
+		last_wired_mode = 'offload';
 
 	let feat_cfg = {};
 	for (let f in FEATURES) {
@@ -318,7 +397,7 @@ function load_cfg() {
 		let raw = cur.get('rtl9617c_pe', spec.sec, spec.opt);
 		params[k] = clamp_int(raw != null ? raw : spec.def, spec);
 	}
-	return { mode: mode, features: feat_cfg, params: params };
+	return { mode: mode, last_wired_mode: last_wired_mode, features: feat_cfg, params: params };
 }
 
 function save_cfg(cfg) {
@@ -326,6 +405,8 @@ function save_cfg(cfg) {
 	if (!cur.get('rtl9617c_pe', 'global'))
 		cur.set('rtl9617c_pe', 'global', 'global');
 	cur.set('rtl9617c_pe', 'global', 'mode', cfg.mode);
+	if (cfg.last_wired_mode == 'off' || cfg.last_wired_mode == 'offload')
+		cur.set('rtl9617c_pe', 'global', 'last_wired_mode', cfg.last_wired_mode);
 
 	for (let f in FEATURES) {
 		let fc = cfg.features[f.id] || { enabled: false, pe: f.default_pe };
@@ -462,8 +543,8 @@ export function apply() {
 	if (wifi.wfo_kernel_managed)
 		return { ok: true, mode: 'wifi_wfo', owner: 'kernel_wfo' };
 
-	if (cfg.mode == 'wifi_wfo' && !wifi.wfo_available) {
-		cfg.mode = 'offload';
+	if (cfg.mode == 'wifi_wfo' && (!wifi.wfo_available || !wifi.wfo_boot_enabled)) {
+		cfg.mode = cfg.last_wired_mode || 'offload';
 		save_cfg(cfg);
 	}
 
@@ -477,16 +558,20 @@ export function apply() {
 	}
 
 	if (cfg.mode == 'wifi_wfo') {
-		let wfo_fw = wifi.wfo_fw || FW_WFO;
-		for (let c = 0; c < 2; c++) {
-			write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '0');
-			write_str(sprintf('%s/pe%d/firmware', SYS_ROOT, c), wfo_fw);
-			write_str(sprintf('%s/pe%d/mode', SYS_ROOT, c), 'wifi_wfo');
-			write_str(sprintf('%s/pe%d/feature_mask', SYS_ROOT, c), '0x0');
-			if (!write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '1'))
-				return { ok: false, error: sprintf('failed to start pe%d in wifi_wfo mode', c) };
-		}
-		return { ok: true, mode: 'wifi_wfo' };
+		/* Kernel WFO is activated at boot via kmod-rtl9617c-wfo + rtw89, not
+		 * directly through rtl9617c-pe.ko. Keep wired PE untouched while waiting
+		 * for reboot, or keep PEs stopped if WFO driver did not claim them.
+		 */
+		let c0_run = read_str(SYS_ROOT + '/pe0/state') == 'running';
+		let c1_run = read_str(SYS_ROOT + '/pe1/state') == 'running';
+		let cur_mode = (c0_run || c1_run) ? 'offload' : (cfg.last_wired_mode || 'off');
+		return {
+			ok: true,
+			mode: cur_mode,
+			boot_mode: 'wifi_wfo',
+			pending_mode: 'wifi_wfo',
+			reboot_required: true
+		};
 	}
 
 	/* General non-exclusive wired offload mode */
@@ -533,7 +618,27 @@ export function status() {
 	let peaxi_clk_hz = driver_loaded ? int(read_str(SYS_ROOT + '/peaxi_clk_hz') || 0) : 0;
 
 	let cores = [ parse_stats(0), parse_stats(1) ];
-	let effective_mode = wifi.wfo_kernel_managed ? 'wifi_wfo' : cfg.mode;
+	let any_core_offload = (cores[0].state == 'running' && cores[0].mode == 'offload') ||
+			       (cores[1].state == 'running' && cores[1].mode == 'offload');
+	let effective_mode = wifi.wfo_kernel_managed
+		? 'wifi_wfo'
+		: (cfg.mode == 'wifi_wfo' ? (any_core_offload ? 'offload' : cfg.last_wired_mode) : cfg.mode);
+
+	let boot_mode = (wifi.present && wifi.wfo_boot_enabled)
+		? 'wifi_wfo'
+		: (cfg.mode == 'off' ? 'off' : 'offload');
+
+	let pending_mode = null;
+	let reboot_required = false;
+	if (wifi.wfo_kernel_managed) {
+		if (boot_mode != 'wifi_wfo') {
+			reboot_required = true;
+			pending_mode = boot_mode;
+		}
+	} else if (wifi.present && wifi.wfo_boot_enabled && wifi.wfo_fw_present) {
+		reboot_required = true;
+		pending_mode = 'wifi_wfo';
+	}
 
 	if (wifi.wfo_kernel_managed) {
 		let pe0_cap = 0, pe0_ul_fwd = 0, pe0_ul_amsdu = 0, pe0_ni_busy = 0;
@@ -667,6 +772,9 @@ export function status() {
 		pe_clk_hz: pe_clk_hz,
 		peaxi_clk_hz: peaxi_clk_hz,
 		mode: effective_mode,
+		boot_mode: boot_mode,
+		pending_mode: pending_mode,
+		reboot_required: reboot_required,
 		wfo_locked: !!wifi.wfo_kernel_managed,
 		params: cfg.params,
 		wireless: wifi,
@@ -680,22 +788,74 @@ export function set_mode(mode) {
 		return { ok: false, error: 'invalid mode' };
 
 	let wifi = detect_wireless();
-	if (wifi.wfo_kernel_managed) {
-		if (mode == 'wifi_wfo') {
-			let cfg = load_cfg();
-			cfg.mode = 'wifi_wfo';
-			save_cfg(cfg);
-			return { ok: true, mode: 'wifi_wfo', owner: 'kernel_wfo' };
-		}
-		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
-	}
-
 	if (mode == 'wifi_wfo' && !wifi.wfo_available)
-		return { ok: false, error: wifi.present ? 'WFO firmware not installed' : 'no wireless hardware detected' };
+		return { ok: false, error: wifi.present ? 'WFO firmware or driver not installed' : 'no wireless hardware detected' };
 
 	let cfg = load_cfg();
+
+	/* While kernel WFO owns PE0/PE1, switching away updates /etc/modules.conf and UCI
+	 * so PE0/PE1 are released cleanly on next boot without disrupting live radios.
+	 */
+	if (wifi.wfo_kernel_managed) {
+		if (mode == 'wifi_wfo') {
+			if (!set_wfo_boot_disabled(false))
+				return { ok: false, error: 'failed to update /etc/modules.conf' };
+			cfg.mode = 'wifi_wfo';
+			save_cfg(cfg);
+			return {
+				ok: true,
+				mode: 'wifi_wfo',
+				boot_mode: 'wifi_wfo',
+				pending_mode: null,
+				reboot_required: false,
+				wfo_boot_enabled: true,
+				owner: 'kernel_wfo'
+			};
+		}
+
+		if (!set_wfo_boot_disabled(true))
+			return { ok: false, error: 'failed to update /etc/modules.conf' };
+		cfg.mode = mode;
+		cfg.last_wired_mode = mode;
+		if (mode == 'off') {
+			for (let f in FEATURES)
+				cfg.features[f.id].enabled = false;
+		}
+		save_cfg(cfg);
+		return {
+			ok: true,
+			mode: 'wifi_wfo',
+			boot_mode: mode,
+			pending_mode: mode,
+			reboot_required: true,
+			wfo_boot_enabled: false,
+			owner: 'kernel_wfo'
+		};
+	}
+
+	/* Currently running without kernel WFO (host Wi-Fi or wired-only model) */
+	if (mode == 'wifi_wfo') {
+		if (!set_wfo_boot_disabled(false))
+			return { ok: false, error: 'failed to update /etc/modules.conf' };
+		cfg.last_wired_mode = (cfg.mode == 'off') ? 'off' : 'offload';
+		cfg.mode = 'wifi_wfo';
+		save_cfg(cfg);
+		return {
+			ok: true,
+			mode: cfg.last_wired_mode,
+			boot_mode: 'wifi_wfo',
+			pending_mode: 'wifi_wfo',
+			reboot_required: true,
+			wfo_boot_enabled: true
+		};
+	}
+
+	if (wifi.present && !set_wfo_boot_disabled(true))
+		return { ok: false, error: 'failed to update /etc/modules.conf' };
+
 	cfg.mode = mode;
-	if (mode == 'off' || mode == 'wifi_wfo') {
+	cfg.last_wired_mode = mode;
+	if (mode == 'off') {
 		for (let f in FEATURES)
 			cfg.features[f.id].enabled = false;
 	}
@@ -721,8 +881,12 @@ export function set_feature(id, enabled, pe) {
 		cfg.features[f.id].pe = p;
 	}
 	cfg.features[f.id].enabled = en;
-	if (en && cfg.mode != 'offload')
+	if (en) {
 		cfg.mode = 'offload';
+		cfg.last_wired_mode = 'offload';
+		if (wifi.present && !set_wfo_boot_disabled(true))
+			return { ok: false, error: 'failed to update /etc/modules.conf' };
+	}
 
 	save_cfg(cfg);
 	return apply();
@@ -752,8 +916,12 @@ export function disable_all() {
 	if (wifi.wfo_kernel_managed)
 		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
 
+	if (wifi.present && !set_wfo_boot_disabled(true))
+		return { ok: false, error: 'failed to update /etc/modules.conf' };
+
 	let cfg = load_cfg();
 	cfg.mode = 'off';
+	cfg.last_wired_mode = 'off';
 	for (let f in FEATURES)
 		cfg.features[f.id].enabled = false;
 	save_cfg(cfg);

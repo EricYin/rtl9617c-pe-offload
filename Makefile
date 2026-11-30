@@ -83,6 +83,9 @@ define Package/rtl9617c-pe-offload/install
 
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/rtl9617c-pe-offload.json $(1)/usr/share/rpcd/acl.d/rtl9617c-pe-offload.json
+
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	$(INSTALL_DATA) ./files/lib/upgrade/keep.d/rtl9617c-pe-offload $(1)/lib/upgrade/keep.d/rtl9617c-pe-offload
 endef
 
 $(eval $(call KernelPackage,rtl9617c-pe))
