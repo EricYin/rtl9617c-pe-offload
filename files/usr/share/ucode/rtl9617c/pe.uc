@@ -231,6 +231,15 @@ function parse_pe_status(phy) {
 			r.pe0_ul_amsdu = int(kv.amsdu || 0);
 		} else if (sec == 'pe0_fault') {
 			r.pe0_fault_cause = kv.cause || '00000000';
+		} else if (sec == 'pe0_util' || sec == 'pe1_util') {
+			r[sec] = {
+				util_permille: int(kv.util_permille || 0),
+				busy_ns: int(kv.busy_ns || 0),
+				win_ns: int(kv.win_ns || 0),
+				uptime_ms: int(kv.uptime_ms || 0),
+				hb: int(kv.hb || 0),
+				prid: kv.prid || ''
+			};
 		}
 	}
 	return r;
@@ -339,6 +348,45 @@ function save_cfg(cfg) {
 	cur.commit('rtl9617c_pe');
 }
 
+function merge_stats_raw(raw, out) {
+	if (!raw)
+		return out;
+
+	for (let line in split(raw, '\n')) {
+		let m = match(line, /^([a-z0-9_]+)=(.*)$/);
+		if (!m)
+			continue;
+		let k = m[1], v = m[2];
+		if (k == 'state' || k == 'mode' || k == 'cp0_prid' ||
+		    k == 'exc_cause' || k == 'exc_epc' || k == 'test_crc' ||
+		    k == 'rx_pool_dma' || k == 'crypto_rev') {
+			out[k] = v;
+		} else if (k == 'feature_mask') {
+			out.feature_mask = hex(v);
+		} else if (match(k, /^feat([0-9]+)$/)) {
+			let fm = match(k, /^feat([0-9]+)$/);
+			let p = split(v, ' ');
+			if (length(p) >= 6) {
+				let fl = hex(p[5]);
+				out.feat_stats[int(fm[1])] = {
+					util_permille: int(p[0]),
+					cycles: int(p[1]),
+					packets: int(p[2]),
+					bytes: int(p[3]),
+					qdepth: int(p[4]),
+					flags: fl,
+					hw_bound: (fl & 2) != 0,
+					drops: length(p) >= 7 ? int(p[6]) : 0,
+					ecn_marks: length(p) >= 8 ? int(p[7]) : 0
+				};
+			}
+		} else if (k in out) {
+			out[k] = int(v);
+		}
+	}
+	return out;
+}
+
 function parse_stats(core_id) {
 	let raw = read_str(sprintf('%s/pe%d/stats', SYS_ROOT, core_id));
 	let out = {
@@ -383,42 +431,24 @@ function parse_stats(core_id) {
 		crypto_errs: 0,
 		feat_stats: {}
 	};
-	if (!raw)
-		return out;
+	return merge_stats_raw(raw, out);
+}
 
-	for (let line in split(raw, '\n')) {
-		let m = match(line, /^([a-z0-9_]+)=(.*)$/);
-		if (!m)
-			continue;
-		let k = m[1], v = m[2];
-		if (k == 'state' || k == 'mode' || k == 'cp0_prid' ||
-		    k == 'exc_cause' || k == 'exc_epc' || k == 'test_crc' ||
-		    k == 'rx_pool_dma' || k == 'crypto_rev') {
-			out[k] = v;
-		} else if (k == 'feature_mask') {
-			out.feature_mask = hex(v);
-		} else if (match(k, /^feat([0-9]+)$/)) {
-			let fm = match(k, /^feat([0-9]+)$/);
-			let p = split(v, ' ');
-			if (length(p) >= 6) {
-				let fl = hex(p[5]);
-				out.feat_stats[int(fm[1])] = {
-					util_permille: int(p[0]),
-					cycles: int(p[1]),
-					packets: int(p[2]),
-					bytes: int(p[3]),
-					qdepth: int(p[4]),
-					flags: fl,
-					hw_bound: (fl & 2) != 0,
-					drops: length(p) >= 7 ? int(p[6]) : 0,
-					ecn_marks: length(p) >= 8 ? int(p[7]) : 0
-				};
-			}
-		} else if (k in out) {
-			out[k] = int(v);
-		}
+function merge_wfo_core_stats(core_id, core, fallback_wfo_util) {
+	let radio_raw = read_str(sprintf('/sys/devices/platform/rtl9617c-pe-radio.%d/stats', core_id));
+	if (radio_raw) {
+		merge_stats_raw(radio_raw, core);
+		return;
 	}
-	return out;
+	if (fallback_wfo_util) {
+		core.util_permille = fallback_wfo_util.util_permille;
+		core.busy_cycles = fallback_wfo_util.busy_ns;
+		core.window_cycles = fallback_wfo_util.win_ns;
+		core.uptime_ms = fallback_wfo_util.uptime_ms;
+		core.heartbeat = fallback_wfo_util.hb;
+		if (fallback_wfo_util.prid)
+			core.cp0_prid = '0x' + fallback_wfo_util.prid;
+	}
 }
 
 export function apply() {
@@ -539,11 +569,16 @@ export function status() {
 		}
 
 		let fw_name = wifi.wfo_fw || FW_WFO_RADIO;
+		let fb_pe0 = length(wifi.radios) ? wifi.radios[0].pe0_util : null;
+		let fb_pe1 = length(wifi.radios) ? wifi.radios[0].pe1_util : null;
 		if (cores[0].state != 'running') {
 			cores[0].owner = 'kernel_wfo';
 			cores[0].state = (pe0_fault || total_faults > 0) ? 'fault' : 'running';
 			cores[0].mode = 'wifi_wfo';
 			cores[0].clk_gated = 0;
+			merge_wfo_core_stats(0, cores[0], fb_pe0);
+			if (pe0_fault || total_faults > 0)
+				cores[0].state = 'fault';
 			if (!cores[0].pe_clk_hz) cores[0].pe_clk_hz = pe_clk_hz;
 			if (!cores[0].peaxi_clk_hz) cores[0].peaxi_clk_hz = peaxi_clk_hz;
 			cores[0].wfo = {
@@ -564,6 +599,9 @@ export function status() {
 			cores[1].state = (pe1_fault || total_faults > 0) ? 'fault' : 'running';
 			cores[1].mode = 'wifi_wfo';
 			cores[1].clk_gated = 0;
+			merge_wfo_core_stats(1, cores[1], fb_pe1);
+			if (pe1_fault || total_faults > 0)
+				cores[1].state = 'fault';
 			if (!cores[1].pe_clk_hz) cores[1].pe_clk_hz = pe_clk_hz;
 			if (!cores[1].peaxi_clk_hz) cores[1].peaxi_clk_hz = peaxi_clk_hz;
 			cores[1].wfo = {
