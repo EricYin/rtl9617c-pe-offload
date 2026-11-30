@@ -6,7 +6,9 @@ import * as uci from 'uci';
 
 const SYS_ROOT = '/sys/kernel/rtl9617c_pe';
 const FW_OFFLOAD = 'rtl9617c/pe-offload.bin';
-const FW_WFO = 'rtl9617c/pe-wfo.bin';
+const FW_WFO_RADIO = 'rtl9617c/pe-radio.bin';
+const FW_WFO_LEGACY = 'rtl9617c/pe-wfo.bin';
+const FW_WFO = FW_WFO_RADIO;
 
 export const FEATURES = [
 	{
@@ -109,6 +111,131 @@ function find_feature(id) {
 	return null;
 }
 
+function parse_kv_tokens(rest) {
+	let kv = {};
+	if (!rest)
+		return kv;
+	for (let tok in split(trim(rest), /\s+/)) {
+		let m = match(tok, /^([A-Za-z0-9_]+)=(.*)$/);
+		if (m)
+			kv[m[1]] = m[2];
+	}
+	return kv;
+}
+
+function parse_phy_driver(phy) {
+	let uev = read_str('/sys/class/ieee80211/' + phy + '/device/uevent');
+	if (!uev)
+		return '';
+	for (let line in split(uev, '\n')) {
+		let m = match(line, /^DRIVER=(.*)$/);
+		if (m)
+			return trim(m[1]);
+	}
+	return '';
+}
+
+function parse_pe_status(phy) {
+	let raw = read_str('/sys/kernel/debug/ieee80211/' + phy + '/pe_status');
+	if (!raw)
+		return null;
+
+	let r = {
+		phy: phy,
+		driver: parse_phy_driver(phy),
+		route_dev: '',
+		slot: -1,
+		attached: false,
+		running: false,
+		tx_active: false,
+		rx_owned: false,
+		ni_active: false,
+		uplink_armed: false,
+		cpu: -1,
+		eq: -1,
+		vp: -1,
+		wifi_id: 0,
+		events: 0,
+		faults: 0,
+		pe0_ul_en: false,
+		pe0_cap: 0,
+		pe0_ul_fwd: 0,
+		pe0_ul_amsdu: 0,
+		pe0_ul_fail: 0,
+		pe0_ni_busy: 0,
+		pe0_fault_cause: '00000000',
+		pe1_ni_en: false,
+		pe1_ni_sent: 0,
+		pe1_ni_rec: 0,
+		pe1_ni_pend: 0,
+		pe1_mpdu: 0,
+		pe1_amsdu: 0,
+		pe1_drop: 0,
+		pe1_ni_rep: 0,
+		pe1_ni_fail: 0,
+		pe1_fault_cause: '00000000',
+		peers: 0
+	};
+
+	for (let line in split(raw, '\n')) {
+		let sm = match(line, /^slot:\s+([0-9]+)\s+(.*)$/);
+		if (sm) {
+			let kv = parse_kv_tokens(sm[2]);
+			r.slot = int(sm[1]);
+			r.attached = (kv.attached == '1');
+			r.running = (kv.running == '1');
+			r.tx_active = (kv.tx_active == '1');
+			r.rx_owned = (kv.rx_owned == '1');
+			continue;
+		}
+		if (match(line, /^peer\[[0-9]+\]:/)) {
+			r.peers++;
+			continue;
+		}
+		let lm = match(line, /^([a-z0-9_]+):\s+(.*)$/);
+		if (!lm)
+			continue;
+		let sec = lm[1];
+		let kv = parse_kv_tokens(lm[2]);
+		if (sec == 'ni') {
+			r.ni_active = (kv.active == '1');
+			r.uplink_armed = (kv.uplink_armed == '1');
+			if ('cpu' in kv) r.cpu = int(kv.cpu);
+			if ('eq' in kv) r.eq = int(kv.eq);
+			if ('vp' in kv) r.vp = int(kv.vp);
+			if ('wifi_id' in kv) r.wifi_id = int(kv.wifi_id);
+			if ('route_dev' in kv) r.route_dev = kv.route_dev;
+		} else if (sec == 'irqs') {
+			r.events = int(kv.event || 0);
+			r.faults = int(kv.fault || 0);
+		} else if (sec == 'pe1_tx_mb') {
+			r.pe1_ni_en = (kv.ni_en == '1');
+			r.pe1_ni_sent = int(kv.ni_sent || 0);
+			r.pe1_ni_rec = int(kv.ni_rec || 0);
+			r.pe1_ni_pend = int(kv.ni_pend || 0);
+		} else if (sec == 'pe1_ni') {
+			r.pe1_mpdu = int(kv.mpdu || 0);
+			r.pe1_amsdu = int(kv.amsdu || 0);
+			r.pe1_drop = int(kv.drop || 0);
+			r.pe1_ni_rep = int(kv.ni_rep || 0);
+			r.pe1_ni_fail = int(kv.ni_fail || 0);
+		} else if (sec == 'pe1_fault') {
+			r.pe1_fault_cause = kv.cause || '00000000';
+		} else if (sec == 'pe0_rx_mb') {
+			r.pe0_ul_en = (kv.ul_en == '1');
+			r.pe0_cap = int(kv.cap || 0);
+			r.pe0_ul_fwd = int(kv.ul_fwd || 0);
+		} else if (sec == 'pe0_ul') {
+			r.pe0_ul_fail = int(kv.fail || 0);
+			r.pe0_ni_busy = int(kv.ni_busy || 0);
+			r.pe0_ul_amsdu = int(kv.amsdu || 0);
+		} else if (sec == 'pe0_fault') {
+			r.pe0_fault_cause = kv.cause || '00000000';
+		}
+	}
+	return r;
+}
+
 function detect_wireless() {
 	let phys = [];
 	let entries = fs.lsdir('/sys/class/ieee80211');
@@ -118,12 +245,44 @@ function detect_wireless() {
 				push(phys, e);
 		}
 	}
-	let wfo_fw = fs.access('/lib/firmware/' + FW_WFO, 'r');
+	phys = sort(phys);
+
+	let has_radio_fw = !!fs.access('/lib/firmware/' + FW_WFO_RADIO, 'r');
+	let has_legacy_fw = !!fs.access('/lib/firmware/' + FW_WFO_LEGACY, 'r');
+	let wfo_fw = has_radio_fw ? FW_WFO_RADIO : (has_legacy_fw ? FW_WFO_LEGACY : null);
+	let wfo_fw_present = has_radio_fw || has_legacy_fw;
+
+	let pe_radio_cores = [];
+	for (let c = 0; c < 2; c++) {
+		if (is_dir('/sys/devices/platform/rtl9617c-pe-radio.' + c))
+			push(pe_radio_cores, c);
+	}
+
+	let radios = [];
+	let active_radios = 0;
+	for (let phy in phys) {
+		let st = parse_pe_status(phy);
+		if (st) {
+			if (st.attached && st.running)
+				active_radios++;
+			push(radios, st);
+		}
+	}
+
+	let wfo_kernel_managed = (length(pe_radio_cores) > 0) || (active_radios > 0);
+	let wfo_active = (active_radios > 0) || (length(pe_radio_cores) > 0);
+
 	return {
 		present: length(phys) > 0,
 		phys: phys,
-		wfo_fw_present: !!wfo_fw,
-		wfo_available: (length(phys) > 0) && !!wfo_fw
+		wfo_fw: wfo_fw,
+		wfo_fw_present: wfo_fw_present,
+		wfo_available: (length(phys) > 0) && (wfo_fw_present || wfo_kernel_managed),
+		wfo_kernel_managed: wfo_kernel_managed,
+		wfo_active: wfo_active,
+		pe_radio_cores: pe_radio_cores,
+		active_radios: active_radios,
+		radios: radios
 	};
 }
 
@@ -269,6 +428,10 @@ export function apply() {
 	let cfg = load_cfg();
 	let wifi = detect_wireless();
 
+	/* Kernel built-in rtl9617c-pe-radio (pe-core + rtw89) exclusively owns PE0/PE1 */
+	if (wifi.wfo_kernel_managed)
+		return { ok: true, mode: 'wifi_wfo', owner: 'kernel_wfo' };
+
 	if (cfg.mode == 'wifi_wfo' && !wifi.wfo_available) {
 		cfg.mode = 'offload';
 		save_cfg(cfg);
@@ -284,9 +447,10 @@ export function apply() {
 	}
 
 	if (cfg.mode == 'wifi_wfo') {
+		let wfo_fw = wifi.wfo_fw || FW_WFO;
 		for (let c = 0; c < 2; c++) {
 			write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '0');
-			write_str(sprintf('%s/pe%d/firmware', SYS_ROOT, c), FW_WFO);
+			write_str(sprintf('%s/pe%d/firmware', SYS_ROOT, c), wfo_fw);
 			write_str(sprintf('%s/pe%d/mode', SYS_ROOT, c), 'wifi_wfo');
 			write_str(sprintf('%s/pe%d/feature_mask', SYS_ROOT, c), '0x0');
 			if (!write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '1'))
@@ -339,6 +503,88 @@ export function status() {
 	let peaxi_clk_hz = driver_loaded ? int(read_str(SYS_ROOT + '/peaxi_clk_hz') || 0) : 0;
 
 	let cores = [ parse_stats(0), parse_stats(1) ];
+	let effective_mode = wifi.wfo_kernel_managed ? 'wifi_wfo' : cfg.mode;
+
+	if (wifi.wfo_kernel_managed) {
+		let pe0_cap = 0, pe0_ul_fwd = 0, pe0_ul_amsdu = 0, pe0_ni_busy = 0;
+		let pe1_ni_sent = 0, pe1_ni_rec = 0, pe1_ni_pend = 0;
+		let pe1_mpdu = 0, pe1_amsdu = 0, pe1_drop = 0, pe1_ni_fail = 0;
+		let total_events = 0, total_faults = 0, total_peers = 0;
+		let pe0_fault = false, pe1_fault = false;
+		let vps = [], cpus = [];
+
+		for (let r in wifi.radios) {
+			pe0_cap += r.pe0_cap;
+			pe0_ul_fwd += r.pe0_ul_fwd;
+			pe0_ul_amsdu += r.pe0_ul_amsdu;
+			pe0_ni_busy += r.pe0_ni_busy;
+			pe1_ni_sent += r.pe1_ni_sent;
+			pe1_ni_rec += r.pe1_ni_rec;
+			pe1_ni_pend += r.pe1_ni_pend;
+			pe1_mpdu += r.pe1_mpdu;
+			pe1_amsdu += r.pe1_amsdu;
+			pe1_drop += r.pe1_drop;
+			pe1_ni_fail += r.pe1_ni_fail;
+			total_events += r.events;
+			total_faults += r.faults;
+			total_peers += r.peers;
+			if (r.pe0_fault_cause && r.pe0_fault_cause != '00000000')
+				pe0_fault = true;
+			if (r.pe1_fault_cause && r.pe1_fault_cause != '00000000')
+				pe1_fault = true;
+			if (r.vp >= 0)
+				push(vps, 'VP' + r.vp);
+			if (r.cpu >= 0)
+				push(cpus, 'CPU' + r.cpu);
+		}
+
+		let fw_name = wifi.wfo_fw || FW_WFO_RADIO;
+		if (cores[0].state != 'running') {
+			cores[0].owner = 'kernel_wfo';
+			cores[0].state = (pe0_fault || total_faults > 0) ? 'fault' : 'running';
+			cores[0].mode = 'wifi_wfo';
+			cores[0].clk_gated = 0;
+			if (!cores[0].pe_clk_hz) cores[0].pe_clk_hz = pe_clk_hz;
+			if (!cores[0].peaxi_clk_hz) cores[0].peaxi_clk_hz = peaxi_clk_hz;
+			cores[0].wfo = {
+				role: 'rx_uplink',
+				firmware: fw_name,
+				radios: wifi.active_radios,
+				cap: pe0_cap,
+				ul_fwd: pe0_ul_fwd,
+				ul_amsdu: pe0_ul_amsdu,
+				ni_busy: pe0_ni_busy,
+				events: total_events,
+				faults: total_faults,
+				vps: vps
+			};
+		}
+		if (cores[1].state != 'running') {
+			cores[1].owner = 'kernel_wfo';
+			cores[1].state = (pe1_fault || total_faults > 0) ? 'fault' : 'running';
+			cores[1].mode = 'wifi_wfo';
+			cores[1].clk_gated = 0;
+			if (!cores[1].pe_clk_hz) cores[1].pe_clk_hz = pe_clk_hz;
+			if (!cores[1].peaxi_clk_hz) cores[1].peaxi_clk_hz = peaxi_clk_hz;
+			cores[1].wfo = {
+				role: 'tx_downlink',
+				firmware: fw_name,
+				radios: wifi.active_radios,
+				ni_sent: pe1_ni_sent,
+				ni_rec: pe1_ni_rec,
+				ni_pend: pe1_ni_pend,
+				mpdu: pe1_mpdu,
+				amsdu: pe1_amsdu,
+				drop: pe1_drop,
+				ni_fail: pe1_ni_fail,
+				events: total_events,
+				faults: total_faults,
+				peers: total_peers,
+				cpus: cpus
+			};
+		}
+	}
+
 	let feat_list = [];
 
 	for (let f in FEATURES) {
@@ -348,7 +594,7 @@ export function status() {
 			util_permille: 0, cycles: 0, packets: 0, bytes: 0,
 			qdepth: 0, flags: 0, hw_bound: false, drops: 0, ecn_marks: 0
 		};
-		let active = (cfg.mode == 'offload') && fc.enabled &&
+		let active = (!wifi.wfo_kernel_managed) && (effective_mode == 'offload') && fc.enabled &&
 			     (core.state == 'running') && ((core.feature_mask & (1 << f.bit)) != 0);
 
 		push(feat_list, {
@@ -361,7 +607,7 @@ export function status() {
 			module_url: f.module_url,
 			hw_capable: !!f.hw_capable,
 			hw_bound: active && !!fs_hw.hw_bound,
-			enabled: fc.enabled,
+			enabled: wifi.wfo_kernel_managed ? false : fc.enabled,
 			active: active,
 			pe: fc.pe,
 			util_permille: active ? fs_hw.util_permille : 0,
@@ -378,11 +624,12 @@ export function status() {
 		delete c.feat_stats;
 
 	return {
-		driver_loaded: driver_loaded,
+		driver_loaded: driver_loaded || wifi.wfo_kernel_managed,
 		arch: 'Taroko RX5281 (MIPS-I)',
 		pe_clk_hz: pe_clk_hz,
 		peaxi_clk_hz: peaxi_clk_hz,
-		mode: cfg.mode,
+		mode: effective_mode,
+		wfo_locked: !!wifi.wfo_kernel_managed,
 		params: cfg.params,
 		wireless: wifi,
 		cores: cores,
@@ -395,6 +642,16 @@ export function set_mode(mode) {
 		return { ok: false, error: 'invalid mode' };
 
 	let wifi = detect_wireless();
+	if (wifi.wfo_kernel_managed) {
+		if (mode == 'wifi_wfo') {
+			let cfg = load_cfg();
+			cfg.mode = 'wifi_wfo';
+			save_cfg(cfg);
+			return { ok: true, mode: 'wifi_wfo', owner: 'kernel_wfo' };
+		}
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+	}
+
 	if (mode == 'wifi_wfo' && !wifi.wfo_available)
 		return { ok: false, error: wifi.present ? 'WFO firmware not installed' : 'no wireless hardware detected' };
 
@@ -413,8 +670,12 @@ export function set_feature(id, enabled, pe) {
 	if (!f)
 		return { ok: false, error: 'unknown feature: ' + (id || '') };
 
-	let cfg = load_cfg();
+	let wifi = detect_wireless();
 	let en = !!enabled;
+	if (wifi.wfo_kernel_managed && en)
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+
+	let cfg = load_cfg();
 	if (pe != null) {
 		let p = int(pe);
 		if (p != 0 && p != 1)
@@ -449,6 +710,10 @@ export function set_params(params) {
 }
 
 export function disable_all() {
+	let wifi = detect_wireless();
+	if (wifi.wfo_kernel_managed)
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+
 	let cfg = load_cfg();
 	cfg.mode = 'off';
 	for (let f in FEATURES)
@@ -458,6 +723,10 @@ export function disable_all() {
 }
 
 export function run_selftest(core_id, iter, mode) {
+	let wifi = detect_wireless();
+	if (wifi.wfo_kernel_managed)
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+
 	let c = int(core_id);
 	if (c != 0 && c != 1)
 		return { ok: false, error: 'invalid core' };
@@ -513,6 +782,10 @@ export function get_rules(core_id) {
 }
 
 export function write_ipsec_sa(core_id, cmd) {
+	let wifi = detect_wireless();
+	if (wifi.wfo_kernel_managed)
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+
 	let c = int(core_id);
 	let s = trim('' + (cmd || ''));
 	if ((c != 0 && c != 1) || s == '' || match(s, /[\r\n]/))
@@ -526,6 +799,10 @@ export function write_ipsec_sa(core_id, cmd) {
 }
 
 export function write_srv6_rule(core_id, cmd) {
+	let wifi = detect_wireless();
+	if (wifi.wfo_kernel_managed)
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+
 	let c = int(core_id);
 	let s = trim('' + (cmd || ''));
 	if ((c != 0 && c != 1) || s == '' || match(s, /[\r\n]/))
@@ -542,6 +819,29 @@ export function get_log(core_id) {
 	let c = int(core_id);
 	if (c != 0 && c != 1)
 		return { ok: false, error: 'invalid core', log: '' };
-	let s = fs.readfile(sprintf('%s/pe%d/log', SYS_ROOT, c));
-	return { ok: true, core: c, log: s || '' };
+	let s = fs.readfile(sprintf('%s/pe%d/log', SYS_ROOT, c)) || '';
+	if (trim(s) == '') {
+		let wifi = detect_wireless();
+		if (wifi.wfo_kernel_managed && length(wifi.radios) > 0) {
+			let lines = [];
+			push(lines, sprintf('# PE%d Kernel Wi-Fi WFO Telemetry (%s)', c, wifi.wfo_fw || FW_WFO_RADIO));
+			for (let r in wifi.radios) {
+				let raw = read_str('/sys/kernel/debug/ieee80211/' + r.phy + '/pe_status');
+				if (!raw)
+					continue;
+				push(lines, sprintf('\n[%s · %s · %s]', r.phy, r.route_dev || '-', r.driver || 'rtw89'));
+				for (let line in split(raw, '\n')) {
+					if (c == 0) {
+						if (match(line, /^(slot|ni|irqs|rx|pe0_|peer\[)/))
+							push(lines, line);
+					} else {
+						if (match(line, /^(slot|ni|irqs|tx|pe1_|peer\[)/))
+							push(lines, line);
+					}
+				}
+			}
+			s = join('\n', lines);
+		}
+	}
+	return { ok: true, core: c, log: s };
 }
