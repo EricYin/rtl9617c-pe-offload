@@ -35,7 +35,7 @@
 ## 🖼️ Live Hardware Showcase (with `luci-app-rtl9617c-pe`)
 
 <div align="center">
-  <img src="docs/images/pe-dashboard.png" alt="RTL9617C Dual 800 MHz PE0/PE1 Coprocessor Dashboard" width="95%" />
+  <img src="docs/images/en/pe-dashboard.png" alt="RTL9617C Dual 800 MHz PE0/PE1 Coprocessor Dashboard" width="95%" />
   <br />
   <sub>Live Youhua PT1500-H10 capture: PE0 (FQ-CoDel hardware fair queueing, 2.28M packets) and PE1 (SRv6 + Multicast + L3QM Direct-RX) running concurrently at 800 MHz</sub>
 </div>
