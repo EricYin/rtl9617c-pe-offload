@@ -13,6 +13,11 @@ const MODULES_CONF = '/etc/modules.conf';
 const WFO_MOD_NAME = 'rtl9617c-wfo';
 const WFO_BEGIN_MARK = '# BEGIN rtl9617c-pe wfo-mode';
 const WFO_END_MARK = '# END rtl9617c-pe wfo-mode';
+const LUCI_MENU_FILES = [
+	'/usr/share/luci/menu.d/luci-app-rtl9617c-qos-v2.json',
+	'/usr/share/luci/menu.d/luci-app-rtl9617c-qos.json',
+	'/usr/share/luci/menu.d/luci-app-rtl9617c-pe.json'
+];
 
 export const FEATURES = [
 	{
@@ -21,7 +26,8 @@ export const FEATURES = [
 		name: 'Hardware FQ-CoDel Fair Queueing',
 		desc: 'Runs 64-queue FQ-CoDel in PE bypass (with 1ns PTP-timed shaping and ECN marking) to eliminate uplink/proxy bufferbloat',
 		module_title: 'Port Shaping & Queueing',
-		module_url: 'admin/network/rtl9617c_qos/ports',
+		module_url: 'admin/network/rtl9617c_qos_v2/ports',
+		module_urls: [ 'admin/network/rtl9617c_qos_v2/ports', 'admin/network/rtl9617c_qos/ports', 'admin/network/rtl9617c_pe' ],
 		default_pe: 0,
 		hw_capable: true,
 		note: 'Hooked into NI TX and DMA LSO VP direct-transmit engine; coexists with other wired offloads on the same core'
@@ -33,6 +39,7 @@ export const FEATURES = [
 		desc: 'Zero-CPU IPsec ESP (AES-GCM-16 / AES-CBC) via L3QM Direct-RX (LDPID 0x14/0x15), exclusive ATU[7] 0x90500000 Crypto DMA, and DMA LSO VP TX',
 		module_title: 'VPN Hardware Offload',
 		module_url: 'admin/network/rtl9617c_vpn',
+		module_urls: [ 'admin/network/rtl9617c_vpn', 'admin/network/rtl9617c_pe' ],
 		default_pe: 0,
 		hw_capable: true,
 		note: 'Bound to L3QM EPP_FIFO 4/5 Direct-RX + ATU[7] 0x90500000 Crypto DMA + DMA LSO VP; ARM seamlessly falls back to ARMv8 AES-CE while PE holds the engine'
@@ -44,6 +51,7 @@ export const FEATURES = [
 		desc: 'Zero-CPU IPv6 Segment Routing (End SL-decrement, H.Encaps SRH push, End.DX decap) via L3QM Direct-RX and DMA LSO VP direct TX',
 		module_title: 'VPN Hardware Offload',
 		module_url: 'admin/network/rtl9617c_vpn',
+		module_urls: [ 'admin/network/rtl9617c_vpn', 'admin/network/rtl9617c_pe' ],
 		default_pe: 1,
 		hw_capable: true,
 		note: 'Bound to L3QM EPP_FIFO 4/5 Direct-RX and DMA LSO VP TX; match policies via L3 CLS TCAM redirect to pe0/pe1'
@@ -55,6 +63,7 @@ export const FEATURES = [
 		desc: 'Takes over host-originated multicast/broadcast packets via PE and a dedicated DMA LSO VP with optional rate pacing',
 		module_title: 'Hardware Offload',
 		module_url: 'admin/network/rtl9617c_offload',
+		module_urls: [ 'admin/network/rtl9617c_offload', 'admin/network/rtl9617c_pe' ],
 		default_pe: 1,
 		hw_capable: true,
 		note: 'Hooked into NI TX and DMA LSO VP direct-transmit engine; coexists with other wired offloads on the same core'
@@ -66,6 +75,7 @@ export const FEATURES = [
 		desc: 'Hardware zero-copy RX-to-TX inner loop (L3FE -> L3QM EPP_FIFO 4/5 -> PE0/PE1 -> DMA LSO VP) bypassing Cortex-A55 completely',
 		module_title: 'PE Coprocessor Dashboard',
 		module_url: 'admin/network/rtl9617c_pe',
+		module_urls: [ 'admin/network/rtl9617c_pe' ],
 		default_pe: 0,
 		hw_capable: true,
 		note: 'LDPID 0x14 (PE0) / 0x15 (PE1) with dedicated 1 MiB non-ACE EQ3/13 & EQ14/15 pools; re-injects to L3FE (0x19) or configured egress LDPID'
@@ -113,6 +123,40 @@ function find_feature(id) {
 			return f;
 	}
 	return null;
+}
+
+function collect_luci_routes() {
+	let routes = {};
+	for (let path in LUCI_MENU_FILES) {
+		let raw = fs.readfile(path);
+		if (!raw)
+			continue;
+		let obj = null;
+		try {
+			obj = json(raw);
+		} catch (e) {
+			obj = null;
+		}
+		if (type(obj) == 'object') {
+			for (let k in obj)
+				routes[k] = true;
+		}
+	}
+	return routes;
+}
+
+function resolve_feature_module(f, routes) {
+	let candidates = f.module_urls || [ f.module_url ];
+	for (let u in candidates) {
+		if (u && routes[u]) {
+			return {
+				url: u,
+				title: (u == 'admin/network/rtl9617c_pe' && f.module_url != u)
+					? 'PE Coprocessor Dashboard' : f.module_title
+			};
+		}
+	}
+	return { url: f.module_url, title: f.module_title };
 }
 
 function parse_kv_tokens(rest) {
@@ -729,6 +773,7 @@ export function status() {
 	}
 
 	let feat_list = [];
+	let luci_routes = collect_luci_routes();
 
 	for (let f in FEATURES) {
 		let fc = cfg.features[f.id] || { enabled: false, pe: f.default_pe };
@@ -739,6 +784,7 @@ export function status() {
 		};
 		let active = (!wifi.wfo_kernel_managed) && (effective_mode == 'offload') && fc.enabled &&
 			     (core.state == 'running') && ((core.feature_mask & (1 << f.bit)) != 0);
+		let mod = resolve_feature_module(f, luci_routes);
 
 		push(feat_list, {
 			id: f.id,
@@ -746,8 +792,8 @@ export function status() {
 			name: f.name,
 			desc: f.desc,
 			note: f.note,
-			module_title: f.module_title,
-			module_url: f.module_url,
+			module_title: mod.title,
+			module_url: mod.url,
 			hw_capable: !!f.hw_capable,
 			hw_bound: active && !!fs_hw.hw_bound,
 			enabled: wifi.wfo_kernel_managed ? false : fc.enabled,
