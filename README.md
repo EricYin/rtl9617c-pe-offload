@@ -4,6 +4,8 @@
 
 **Realtek RTL9617C (Taurus) 双核 Taroko RX5281 (MIPS-I) 协处理器裸机卸载固件、树外驱动与编排引擎**
 
+**简体中文** | [English](README_EN.md)
+
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Target: RTL9617C](https://img.shields.io/badge/Target-RTL9617C%20(Taurus)-brightgreen.svg)](https://github.com/crysister/rtl9617c-packages)
 [![Architecture: Dual 800 MHz MIPS-I](https://img.shields.io/badge/PE0%2FPE1-Dual%20800MHz%20Taroko%20MIPS--I-blueviolet.svg)](#核心卖点)
