@@ -100,6 +100,11 @@
 #define TAURUS_CFG_PD_OFFLOAD(c)	BIT(28 + (c))
 #define TAURUS_RST_PE_BIT(c)		BIT(18 + (c))
 #define TAURUS_RST_RCPU_BIT(c)		BIT(20 + (c))
+#define TAURUS_RST_ALL_RCPU_MASK	(TAURUS_RST_RCPU_BIT(0) | TAURUS_RST_RCPU_BIT(1))
+#define TAURUS_PEDIV_FPLL_DIV_MASK	0x3fU
+#define TAURUS_PEDIV_FPLL_DIV_DEF	0x04U
+#define TAURUS_PEDIV_OFFLOAD_SEL_BIT	BIT(6)
+#define TAURUS_FPLL_RSTB_MASK		(0x3U << 10)
 #define TAURUS_SRAM_ISO_BIT		BIT(5)
 
 enum rtl_pe_state {
@@ -312,6 +317,48 @@ static void rtl_pe_set_clk_pd(struct rtl_pe_core *pe, bool power_down)
 	writel(v, cfg);
 	readl(cfg);
 	pe->clk_gated = power_down;
+}
+
+static void rtl_pe_ensure_fpll_clk(struct rtl_pe_core *pe)
+{
+	void __iomem *pediv_reg = pe->ctrl->glb + TAURUS_GLB_PEDIV_OFF;
+	u32 pediv, fpll0, rst;
+
+	pediv = readl(pediv_reg);
+	if (!(pediv & TAURUS_PEDIV_OFFLOAD_SEL_BIT))
+		return;
+
+	/*
+	 * Switch shared mux_pe from CPLL (div_c2f) back to FPLL (div_fpll)
+	 * only when FPLL is active and both Taroko RCPU cores are held in
+	 * reset so an active sibling core or WFO engine is never glitched.
+	 */
+	fpll0 = readl(pe->ctrl->glb + TAURUS_GLB_FPLL0_OFF);
+	if (!(fpll0 & TAURUS_FPLL_RSTB_MASK)) {
+		dev_warn(pe->ctrl->dev,
+			 "pe%u: PEDIV.offload_sel=1 (CPLL) but FPLL0=0x%08x not ready; keeping CPLL\n",
+			 pe->id, fpll0);
+		return;
+	}
+
+	rst = readl(pe->ctrl->glb + TAURUS_GLB_RST_OFF);
+	if ((rst & TAURUS_RST_ALL_RCPU_MASK) != TAURUS_RST_ALL_RCPU_MASK) {
+		dev_warn(pe->ctrl->dev,
+			 "pe%u: PEDIV.offload_sel=1 (CPLL) while sibling PE active (rst=0x%08x); keeping CPLL\n",
+			 pe->id, rst);
+		return;
+	}
+
+	if (!(pediv & TAURUS_PEDIV_FPLL_DIV_MASK))
+		pediv |= TAURUS_PEDIV_FPLL_DIV_DEF;
+	pediv &= ~TAURUS_PEDIV_OFFLOAD_SEL_BIT;
+	writel(pediv, pediv_reg);
+	readl(pediv_reg);
+	udelay(20);
+
+	dev_info(pe->ctrl->dev,
+		 "pe%u: switched PE clock mux from CPLL to FPLL (PEDIV=0x%08x) so CPU DVFS stays independent\n",
+		 pe->id, readl(pediv_reg));
 }
 
 static int rtl_pe_hw_save_once(struct rtl_pe_core *pe)
@@ -1047,6 +1094,9 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 	writel(readl(pe->sram) | TAURUS_SRAM_ISO_BIT, pe->sram);
 	readl(pe->sram);
 	udelay(1000);
+
+	/* Ensure PE runs on independent FPLL (800 MHz) instead of sharing CPLL */
+	rtl_pe_ensure_fpll_clk(pe);
 
 	bist = pe->ctrl->glb + TAURUS_GLB_BIST_OFF;
 	writel(readl(bist) & ~TAURUS_BIST_PE_SRAM_BIT, bist);
