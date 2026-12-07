@@ -1286,36 +1286,6 @@ static int pe_crypto_gcm(u32 sc_va, u32 sc_pa, u32 enc,
 	return pe_crypto_wait_done();
 }
 
-static int pe_crypto_cbc(u32 sc_va, u32 sc_pa, u32 enc,
-			 volatile const u8 *key, u32 keylen,
-			 const u8 *iv16, u32 src_pa, u32 dst_pa, u32 len)
-{
-	volatile u32 *cmd = (volatile u32 *)(sc_va + PE_CR_OFF_CMD);
-	volatile u8 *keyp = (volatile u8 *)(sc_va + PE_CR_OFF_KEY);
-	volatile u8 *ivp = (volatile u8 *)(sc_va + PE_CR_OFF_IV);
-	u32 kl = pe_aes_kl(keylen);
-	u32 i;
-
-	for (i = 0; i < 7U; i++)
-		cmd[i] = 0U;
-	cmd[0] = (enc ? 0x40000081U : 0x40000001U) | (kl << 8);
-	cmd[1] = 0x00020000U | ((len & 0xfU) << 4);
-	cmd[2] = ((len + 15U) >> 4) << 16;
-
-	pe_copy_bytes(keyp, key, keylen);
-	for (i = 0; i < 16U; i++)
-		ivp[i] = iv16[i];
-	pe_sync();
-
-	pe_cr_dst(0x78000000U | (len & 0xffffffU), dst_pa);
-	pe_cr_src(0x63000000U, sc_pa + PE_CR_OFF_CMD);
-	pe_cr_src(0x60000000U | ((keylen >> 2) & 0xfU), sc_pa + PE_CR_OFF_KEY);
-	pe_cr_src(0x60000040U, sc_pa + PE_CR_OFF_IV);
-	pe_cr_src(0x50000000U | ((len & 0x3fffU) << 14), src_pa);
-
-	return pe_crypto_wait_done();
-}
-
 /* NIST SP 800-38D AES-128-GCM KAT (encrypt + decrypt verify via ATU[7]) */
 static u32 pe_crypto_run_kat(volatile struct rtl_pe_shm *shm,
 			     u32 sc_va, u32 sc_pa)
@@ -1392,6 +1362,59 @@ static u32 pe_crypto_run_kat(volatile struct rtl_pe_shm *shm,
 
 /* ===================== HW IPsec ESP & SRv6 Data Plane ===================== */
 
+/* RFC 4303 64-bit sliding anti-replay check (pure 32-bit ops for bare-metal MIPS-I) */
+static int pe_ipsec_replay_check(volatile const struct rtl_pe_ipsec_sa *sa, u32 seq)
+{
+	u32 hi, diff;
+
+	if (seq == 0U)
+		return 0;
+	hi = sa->replay_hi;
+	if (seq > hi)
+		return 1;
+	diff = hi - seq;
+	if (diff >= 64U)
+		return 0;
+	if (diff < 32U)
+		return (sa->replay_win_lo & (1U << diff)) == 0U;
+	return (sa->replay_win_hi & (1U << (diff - 32U))) == 0U;
+}
+
+/* Advance 64-bit anti-replay window ONLY after AEAD authentication succeeds */
+static void pe_ipsec_replay_advance(volatile struct rtl_pe_ipsec_sa *sa, u32 seq)
+{
+	u32 hi = sa->replay_hi;
+	u32 wlo = sa->replay_win_lo;
+	u32 whi = sa->replay_win_hi;
+
+	if (seq > hi) {
+		u32 shift = seq - hi;
+
+		if (hi == 0U || shift >= 64U) {
+			wlo = 1U;
+			whi = 0U;
+		} else if (shift >= 32U) {
+			whi = wlo << (shift - 32U);
+			wlo = 1U;
+		} else {
+			whi = (whi << shift) | (wlo >> (32U - shift));
+			wlo = (wlo << shift) | 1U;
+		}
+		hi = seq;
+	} else {
+		u32 diff = hi - seq;
+
+		if (diff < 32U)
+			wlo |= (1U << diff);
+		else if (diff < 64U)
+			whi |= (1U << (diff - 32U));
+	}
+	sa->replay_hi = hi;
+	sa->replay_win_lo = wlo;
+	sa->replay_win_hi = whi;
+	sa->seq = hi;
+}
+
 /* Returns: 1=transformed ready to TX, 0=no match, -1=matched but drop */
 static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
 			volatile struct rtl_pe_ipsec_sa *sas,
@@ -1414,20 +1437,26 @@ static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
 	if (etype == PE_ETH_P_IP && (pkt[14] >> 4) == 4U && pkt[23] == 50U) {
 		u32 ihl = (u32)(pkt[14] & 0xfU) * 4U;
 		u32 ip_tot = rd_be16(pkt + 16U);
-		u32 esp_off, esp_len, spi;
+		u32 pkt_sip, pkt_dip, esp_off, esp_len, spi, seq;
 		volatile struct rtl_pe_ipsec_sa *sa = 0;
 
 		if (ihl < 20U || ip_tot <= ihl + 16U || 14U + ip_tot > pkt_len)
 			return 0;
+		pkt_sip = rd_be32(pkt + 26U);
+		pkt_dip = rd_be32(pkt + 30U);
 		esp_off = 14U + ihl;
 		esp_len = ip_tot - ihl;
 		spi = rd_be32(pkt + esp_off);
+		seq = rd_be32(pkt + esp_off + 4U);
 
 		for (i = 0; i < RTL_PE_IPSEC_SA_MAX; i++) {
 			u32 fl = sas[i].flags;
 
 			if ((fl & RTL_PE_SA_F_ACTIVE) &&
-			    !(fl & RTL_PE_SA_F_ENCRYPT) && sas[i].spi == spi) {
+			    !(fl & RTL_PE_SA_F_ENCRYPT) &&
+			    sas[i].spi == spi &&
+			    rd_be32((volatile const u8 *)&sas[i].src_ip) == pkt_sip &&
+			    rd_be32((volatile const u8 *)&sas[i].dst_ip) == pkt_dip) {
 				sa = &sas[i];
 				break;
 			}
@@ -1437,68 +1466,64 @@ static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
 
 		{
 			u8 saved_mac[12];
-			u32 ct_len, inner_len;
+			u8 aad[8], iv12[12];
+			u8 diff = 0;
+			u32 ct_len, inner_len, min_inner;
 			u8 pad_len, nh;
 			int rc;
+
+			/* Fail closed on unauthenticated non-GCM SAs */
+			if (!(sa->flags & RTL_PE_SA_F_GCM)) {
+				shm->crypto_errs = shm->crypto_errs + 1U;
+				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+				return -1;
+			}
+
+			/* Check 64-bit sliding anti-replay window before decrypt */
+			if (!pe_ipsec_replay_check(sa, seq)) {
+				shm->crypto_errs = shm->crypto_errs + 1U;
+				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+				return -1;
+			}
+
+			/* Minimum ESP: SPI(4) + SEQ(4) + IV(8) + IPv4(20) + PadHdr(2) + ICV(16) = 54B */
+			if (esp_len < 54U || esp_len - 32U > RTL_PE_SLOT_SIZE) {
+				shm->crypto_errs = shm->crypto_errs + 1U;
+				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+				return -1;
+			}
 
 			for (i = 0; i < 12U; i++)
 				saved_mac[i] = pkt[i];
 
-			if (sa->flags & RTL_PE_SA_F_GCM) {
-				u8 aad[8], iv12[12];
-				u8 diff = 0;
+			ct_len = esp_len - 32U;
+			for (i = 0; i < 8U; i++)
+				aad[i] = pkt[esp_off + i];
+			for (i = 0; i < 4U; i++)
+				iv12[i] = sa->salt[i];
+			for (i = 0; i < 8U; i++)
+				iv12[4U + i] = pkt[esp_off + 8U + i];
 
-				if (esp_len < 34U) {
-					shm->crypto_errs = shm->crypto_errs + 1U;
-					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
-					return -1;
-				}
-				ct_len = esp_len - 32U;
-				for (i = 0; i < 8U; i++)
-					aad[i] = pkt[esp_off + i];
-				for (i = 0; i < 4U; i++)
-					iv12[i] = sa->salt[i];
-				for (i = 0; i < 8U; i++)
-					iv12[4U + i] = pkt[esp_off + 8U + i];
-
-				rc = pe_crypto_gcm(sc_va, sc_pa, 0U,
-						   sa->key, sa->keylen, iv12,
-						   aad, 8U,
-						   buf_pa + pkt_off + esp_off + 16U,
-						   tmp_pa, ct_len);
-				if (rc != 0) {
-					shm->crypto_errs = shm->crypto_errs + 1U;
-					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
-					return -1;
-				}
-				for (i = 0; i < 16U; i++)
-					diff |= icvp[i] ^ pkt[esp_off + 16U + ct_len + i];
-				if (diff) {
-					shm->crypto_errs = shm->crypto_errs + 1U;
-					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
-					return -1;
-				}
-			} else {
-				u8 iv16[16];
-
-				if (esp_len < 40U || ((esp_len - 24U) & 0xfU)) {
-					shm->crypto_errs = shm->crypto_errs + 1U;
-					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
-					return -1;
-				}
-				ct_len = esp_len - 24U;
-				for (i = 0; i < 16U; i++)
-					iv16[i] = pkt[esp_off + 8U + i];
-				rc = pe_crypto_cbc(sc_va, sc_pa, 0U,
-						   sa->key, sa->keylen, iv16,
-						   buf_pa + pkt_off + esp_off + 24U,
-						   tmp_pa, ct_len);
-				if (rc != 0) {
-					shm->crypto_errs = shm->crypto_errs + 1U;
-					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
-					return -1;
-				}
+			rc = pe_crypto_gcm(sc_va, sc_pa, 0U,
+					   sa->key, sa->keylen, iv12,
+					   aad, 8U,
+					   buf_pa + pkt_off + esp_off + 16U,
+					   tmp_pa, ct_len);
+			if (rc != 0) {
+				shm->crypto_errs = shm->crypto_errs + 1U;
+				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+				return -1;
 			}
+			for (i = 0; i < 16U; i++)
+				diff |= icvp[i] ^ pkt[esp_off + 16U + ct_len + i];
+			if (diff) {
+				shm->crypto_errs = shm->crypto_errs + 1U;
+				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+				return -1;
+			}
+
+			/* Advance anti-replay window ONLY after AEAD authentication succeeded */
+			pe_ipsec_replay_advance(sa, seq);
 
 			pad_len = tmp[ct_len - 2U];
 			nh = tmp[ct_len - 1U];
@@ -1508,6 +1533,24 @@ static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
 				return -1;
 			}
 			inner_len = ct_len - (u32)pad_len - 2U;
+			min_inner = (nh == 41U) ? 40U : 20U;
+			if (inner_len < min_inner ||
+			    14U + inner_len + RTL_PE_DMA_HDR_LEN > RTL_PE_SLOT_SIZE ||
+			    (nh == 4U && (tmp[0] >> 4) != 4U) ||
+			    (nh == 41U && (tmp[0] >> 4) != 6U)) {
+				shm->crypto_errs = shm->crypto_errs + 1U;
+				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+				return -1;
+			}
+
+			/* RFC 4303 section 2.4: validate sequential padding bytes 1..pad_len */
+			for (i = 0; i < (u32)pad_len; i++) {
+				if (tmp[inner_len + i] != (u8)(i + 1U)) {
+					shm->crypto_errs = shm->crypto_errs + 1U;
+					shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+					return -1;
+				}
+			}
 
 			{
 				volatile u8 *out = (volatile u8 *)(buf_va + RTL_PE_DMA_HDR_LEN);
@@ -1540,9 +1583,10 @@ static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
 	if (etype == PE_ETH_P_IP || etype == PE_ETH_P_IPV6) {
 		volatile struct rtl_pe_ipsec_sa *sa = 0;
 		u32 inner_len = pkt_len - 14U;
-		u32 align, pt_len, pad_len, seq, esp_hdr_len, out_wire;
+		u32 min_inner = (etype == PE_ETH_P_IPV6) ? 40U : 20U;
+		u32 pt_len, pad_len, seq, esp_hdr_len, out_wire;
 		u8 nh = (etype == PE_ETH_P_IPV6) ? 41U : 4U;
-		u8 saved_mac[12];
+		u8 saved_mac[12], aad[8], iv12[12];
 		volatile u8 *out = (volatile u8 *)(buf_va + RTL_PE_DMA_HDR_LEN);
 		int rc;
 
@@ -1555,14 +1599,29 @@ static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
 				break;
 			}
 		}
-		if (!sa || inner_len < 20U || inner_len > 1440U)
+		if (!sa || inner_len < min_inner || inner_len > 1440U)
 			return 0;
+
+		/* Fail closed on unauthenticated non-GCM SAs */
+		if (!(sa->flags & RTL_PE_SA_F_GCM)) {
+			shm->crypto_errs = shm->crypto_errs + 1U;
+			shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+			return -1;
+		}
+
+		/* Refuse 32-bit ESP sequence wrap to prevent AES-GCM nonce reuse */
+		seq = sa->seq;
+		if (seq == 0U || seq == 0xffffffffU) {
+			shm->crypto_errs = shm->crypto_errs + 1U;
+			shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+			return -1;
+		}
+		sa->seq = seq + 1U;
 
 		for (i = 0; i < 12U; i++)
 			saved_mac[i] = pkt[i];
 
-		align = (sa->flags & RTL_PE_SA_F_GCM) ? 4U : 16U;
-		pt_len = ((inner_len + 2U + align - 1U) / align) * align;
+		pt_len = ((inner_len + 2U + 3U) & ~3U);
 		pad_len = pt_len - inner_len - 2U;
 
 		pe_copy_bytes(tmp, pkt + 14U, inner_len);
@@ -1571,9 +1630,6 @@ static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
 		tmp[pt_len - 2U] = (u8)pad_len;
 		tmp[pt_len - 1U] = nh;
 		pe_sync();
-
-		seq = sa->seq;
-		sa->seq = seq + 1U;
 
 		if (pe_mac_nonzero(sa->outer_dmac))
 			pe_copy_bytes(out, sa->outer_dmac, 6U);
@@ -1591,53 +1647,27 @@ static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
 		wr_be32(out + 34U, sa->spi);
 		wr_be32(out + 38U, seq);
 
-		if (sa->flags & RTL_PE_SA_F_GCM) {
-			u8 aad[8], iv12[12];
+		esp_hdr_len = 16U; /* SPI(4) + SEQ(4) + IV(8) */
+		wr_be32(out + 42U, 0U);
+		wr_be32(out + 46U, seq);
+		for (i = 0; i < 8U; i++)
+			aad[i] = out[34U + i];
+		for (i = 0; i < 4U; i++)
+			iv12[i] = sa->salt[i];
+		for (i = 0; i < 8U; i++)
+			iv12[4U + i] = out[42U + i];
 
-			esp_hdr_len = 16U; /* SPI(4) + SEQ(4) + IV(8) */
-			wr_be32(out + 42U, 0U);
-			wr_be32(out + 46U, seq);
-			for (i = 0; i < 8U; i++)
-				aad[i] = out[34U + i];
-			for (i = 0; i < 4U; i++)
-				iv12[i] = sa->salt[i];
-			for (i = 0; i < 8U; i++)
-				iv12[4U + i] = out[42U + i];
-
-			rc = pe_crypto_gcm(sc_va, sc_pa, 1U, sa->key, sa->keylen,
-					   iv12, aad, 8U, tmp_pa,
-					   buf_pa + RTL_PE_DMA_HDR_LEN + 34U + esp_hdr_len,
-					   pt_len);
-			if (rc != 0) {
-				shm->crypto_errs = shm->crypto_errs + 1U;
-				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
-				return -1;
-			}
-			pe_copy_bytes(out + 34U + esp_hdr_len + pt_len, icvp, 16U);
-			out_wire = 34U + esp_hdr_len + pt_len + 16U;
-		} else {
-			u8 iv16[16];
-
-			esp_hdr_len = 24U; /* SPI(4) + SEQ(4) + IV(16) */
-			for (i = 0; i < 4U; i++)
-				iv16[i] = sa->salt[i];
-			wr_be32(iv16 + 4U, sa->spi);
-			wr_be32(iv16 + 8U, seq);
-			wr_be32(iv16 + 12U, seq ^ 0xa5a55a5aU);
-			for (i = 0; i < 16U; i++)
-				out[42U + i] = iv16[i];
-
-			rc = pe_crypto_cbc(sc_va, sc_pa, 1U, sa->key, sa->keylen,
-					   iv16, tmp_pa,
-					   buf_pa + RTL_PE_DMA_HDR_LEN + 34U + esp_hdr_len,
-					   pt_len);
-			if (rc != 0) {
-				shm->crypto_errs = shm->crypto_errs + 1U;
-				shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
-				return -1;
-			}
-			out_wire = 34U + esp_hdr_len + pt_len;
+		rc = pe_crypto_gcm(sc_va, sc_pa, 1U, sa->key, sa->keylen,
+				   iv12, aad, 8U, tmp_pa,
+				   buf_pa + RTL_PE_DMA_HDR_LEN + 34U + esp_hdr_len,
+				   pt_len);
+		if (rc != 0) {
+			shm->crypto_errs = shm->crypto_errs + 1U;
+			shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+			return -1;
 		}
+		pe_copy_bytes(out + 34U + esp_hdr_len + pt_len, icvp, 16U);
+		out_wire = 34U + esp_hdr_len + pt_len + 16U;
 
 		/* Outer IPv4 header at out + 14 */
 		out[14] = 0x45U;
@@ -1724,7 +1754,8 @@ static int pe_try_srv6(volatile struct rtl_pe_shm *shm,
 		u32 srh_off = 54U;
 		u32 srh_len, sl, le;
 
-		if (pkt[20] != 43U || pkt_len < srh_off + 24U) {
+		/* RFC 8986: drop packet if Hop Limit <= 1 */
+		if (pkt[21] <= 1U || pkt[20] != 43U || pkt_len < srh_off + 24U) {
 			shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
 			return -1;
 		}
@@ -1732,16 +1763,16 @@ static int pe_try_srv6(volatile struct rtl_pe_shm *shm,
 		sl = pkt[srh_off + 3U];
 		le = pkt[srh_off + 4U];
 		if (pkt[srh_off + 2U] != 4U || !sl || sl > le + 1U ||
+		    srh_len < 24U ||
 		    srh_off + srh_len > pkt_len ||
-		    srh_off + 8U + (sl * 16U) > pkt_len) {
+		    8U + (sl * 16U) > srh_len) {
 			shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
 			return -1;
 		}
 		sl--;
 		pkt[srh_off + 3U] = (u8)sl;
 		pe_copy_bytes(pkt + 38U, pkt + srh_off + 8U + sl * 16U, 16U);
-		if (pkt[21] > 1U)
-			pkt[21] = (u8)(pkt[21] - 1U);
+		pkt[21] = (u8)(pkt[21] - 1U);
 		if (pe_mac_nonzero(best->outer_dmac))
 			pe_copy_bytes(pkt, best->outer_dmac, 6U);
 		if (pe_mac_nonzero(best->outer_smac))
@@ -1840,6 +1871,11 @@ static int pe_try_srv6(volatile struct rtl_pe_shm *shm,
 			return -1;
 		}
 		inner_len = pkt_len - off;
+		if (inner_len < ((nh == 41U) ? 40U : 20U) ||
+		    14U + inner_len + RTL_PE_DMA_HDR_LEN > RTL_PE_SLOT_SIZE) {
+			shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
+			return -1;
+		}
 		for (i = 0; i < 12U; i++)
 			saved_mac[i] = pkt[i];
 		pe_copy_bytes(tmp, pkt + off, inner_len);

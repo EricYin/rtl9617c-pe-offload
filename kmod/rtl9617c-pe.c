@@ -18,6 +18,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kobject.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
@@ -25,6 +26,7 @@
 #include <linux/platform_device.h>
 #include <linux/rcupdate.h>
 #include <linux/reboot.h>
+#include <linux/regmap.h>
 #include <linux/sizes.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
@@ -114,11 +116,17 @@ enum rtl_pe_state {
 };
 
 struct rtl_pe_ctrl;
+struct rtl_pe_core;
+
+struct rtl_pe_kobj {
+	struct kobject kobj;
+	struct rtl_pe_core *pe;
+};
 
 struct rtl_pe_core {
 	struct rtl_pe_ctrl *ctrl;
 	unsigned int id;
-	struct kobject kobj;
+	struct rtl_pe_kobj *pk;
 
 	void __iomem *atu;
 	void __iomem *sram;
@@ -186,6 +194,7 @@ struct rtl_pe_core {
 
 struct rtl_pe_ctrl {
 	struct device *dev;
+	struct regmap *glb_regmap;
 	void __iomem *glb;
 	void __iomem *dma_base;
 	struct clk *pe_clk;
@@ -248,6 +257,31 @@ static inline void *pe_epp_ring(struct rtl_pe_core *pe)
 	return pe->mem ? (void *)((u8 *)pe->mem + RTL_PE_EPP_RING_OFF) : NULL;
 }
 
+static u32 rtl_pe_glb_read(struct rtl_pe_ctrl *ctrl, u32 off)
+{
+	u32 val = 0;
+
+	if (ctrl->glb_regmap) {
+		regmap_read(ctrl->glb_regmap, off, &val);
+		return val;
+	}
+	return readl(ctrl->glb + off);
+}
+
+static void rtl_pe_glb_rmw(struct rtl_pe_ctrl *ctrl, u32 off, u32 mask, u32 val)
+{
+	u32 cur;
+
+	if (ctrl->glb_regmap) {
+		regmap_update_bits(ctrl->glb_regmap, off, mask, val);
+		regmap_read(ctrl->glb_regmap, off, &cur);
+		return;
+	}
+	cur = (readl(ctrl->glb + off) & ~mask) | (val & mask);
+	writel(cur, ctrl->glb + off);
+	readl(ctrl->glb + off);
+}
+
 static void rtl_pe_read_clks(struct rtl_pe_ctrl *ctrl, u32 *pe_hz, u32 *peaxi_hz)
 {
 	u32 ref = 25000000U;
@@ -259,9 +293,9 @@ static void rtl_pe_read_clks(struct rtl_pe_ctrl *ctrl, u32 *pe_hz, u32 *peaxi_hz
 		return;
 	}
 
-	cpll0 = readl(ctrl->glb + TAURUS_GLB_CPLL0_OFF);
-	fpll0 = readl(ctrl->glb + TAURUS_GLB_FPLL0_OFF);
-	pediv = readl(ctrl->glb + TAURUS_GLB_PEDIV_OFF);
+	cpll0 = rtl_pe_glb_read(ctrl, TAURUS_GLB_CPLL0_OFF);
+	fpll0 = rtl_pe_glb_read(ctrl, TAURUS_GLB_FPLL0_OFF);
+	pediv = rtl_pe_glb_read(ctrl, TAURUS_GLB_PEDIV_OFF);
 
 	if (cpll0 & BIT(14))
 		cpll = ref * ((cpll0 & 0xff) + 3);
@@ -296,35 +330,25 @@ static int rtl_pe_atu_cmd(struct rtl_pe_core *pe, u32 cmd)
 
 static void rtl_pe_set_reset(struct rtl_pe_core *pe, u32 bits)
 {
-	void __iomem *rst = pe->ctrl->glb + TAURUS_GLB_RST_OFF;
 	u32 mask = TAURUS_RST_PE_BIT(pe->id) | TAURUS_RST_RCPU_BIT(pe->id);
-	u32 v = (readl(rst) & ~mask) | (bits & mask);
 
-	writel(v, rst);
-	readl(rst);
+	rtl_pe_glb_rmw(pe->ctrl, TAURUS_GLB_RST_OFF, mask, bits);
 }
 
 static void rtl_pe_set_clk_pd(struct rtl_pe_core *pe, bool power_down)
 {
-	void __iomem *cfg = pe->ctrl->glb + TAURUS_GLB_CFG_OFF;
 	u32 bit = TAURUS_CFG_PD_OFFLOAD(pe->id);
-	u32 v = readl(cfg);
 
-	if (power_down)
-		v |= bit;
-	else
-		v &= ~bit;
-	writel(v, cfg);
-	readl(cfg);
+	rtl_pe_glb_rmw(pe->ctrl, TAURUS_GLB_CFG_OFF, bit,
+		       power_down ? bit : 0);
 	pe->clk_gated = power_down;
 }
 
 static void rtl_pe_ensure_fpll_clk(struct rtl_pe_core *pe)
 {
-	void __iomem *pediv_reg = pe->ctrl->glb + TAURUS_GLB_PEDIV_OFF;
-	u32 pediv, fpll0, rst;
+	u32 pediv, fpll0, rst, mask, val;
 
-	pediv = readl(pediv_reg);
+	pediv = rtl_pe_glb_read(pe->ctrl, TAURUS_GLB_PEDIV_OFF);
 	if (!(pediv & TAURUS_PEDIV_OFFLOAD_SEL_BIT))
 		return;
 
@@ -333,7 +357,7 @@ static void rtl_pe_ensure_fpll_clk(struct rtl_pe_core *pe)
 	 * only when FPLL is active and both Taroko RCPU cores are held in
 	 * reset so an active sibling core or WFO engine is never glitched.
 	 */
-	fpll0 = readl(pe->ctrl->glb + TAURUS_GLB_FPLL0_OFF);
+	fpll0 = rtl_pe_glb_read(pe->ctrl, TAURUS_GLB_FPLL0_OFF);
 	if (!(fpll0 & TAURUS_FPLL_RSTB_MASK)) {
 		dev_warn(pe->ctrl->dev,
 			 "pe%u: PEDIV.offload_sel=1 (CPLL) but FPLL0=0x%08x not ready; keeping CPLL\n",
@@ -341,7 +365,7 @@ static void rtl_pe_ensure_fpll_clk(struct rtl_pe_core *pe)
 		return;
 	}
 
-	rst = readl(pe->ctrl->glb + TAURUS_GLB_RST_OFF);
+	rst = rtl_pe_glb_read(pe->ctrl, TAURUS_GLB_RST_OFF);
 	if ((rst & TAURUS_RST_ALL_RCPU_MASK) != TAURUS_RST_ALL_RCPU_MASK) {
 		dev_warn(pe->ctrl->dev,
 			 "pe%u: PEDIV.offload_sel=1 (CPLL) while sibling PE active (rst=0x%08x); keeping CPLL\n",
@@ -349,16 +373,18 @@ static void rtl_pe_ensure_fpll_clk(struct rtl_pe_core *pe)
 		return;
 	}
 
-	if (!(pediv & TAURUS_PEDIV_FPLL_DIV_MASK))
-		pediv |= TAURUS_PEDIV_FPLL_DIV_DEF;
-	pediv &= ~TAURUS_PEDIV_OFFLOAD_SEL_BIT;
-	writel(pediv, pediv_reg);
-	readl(pediv_reg);
+	mask = TAURUS_PEDIV_OFFLOAD_SEL_BIT;
+	val = 0;
+	if (!(pediv & TAURUS_PEDIV_FPLL_DIV_MASK)) {
+		mask |= TAURUS_PEDIV_FPLL_DIV_MASK;
+		val |= TAURUS_PEDIV_FPLL_DIV_DEF;
+	}
+	rtl_pe_glb_rmw(pe->ctrl, TAURUS_GLB_PEDIV_OFF, mask, val);
 	udelay(20);
 
 	dev_info(pe->ctrl->dev,
 		 "pe%u: switched PE clock mux from CPLL to FPLL (PEDIV=0x%08x) so CPU DVFS stays independent\n",
-		 pe->id, readl(pediv_reg));
+		 pe->id, rtl_pe_glb_read(pe->ctrl, TAURUS_GLB_PEDIV_OFF));
 }
 
 static int rtl_pe_hw_save_once(struct rtl_pe_core *pe)
@@ -370,8 +396,8 @@ static int rtl_pe_hw_save_once(struct rtl_pe_core *pe)
 	if (pe->hw_saved)
 		return 0;
 
-	pe->glb_saved = readl(pe->ctrl->glb + TAURUS_GLB_CFG_OFF);
-	rst_val = readl(pe->ctrl->glb + TAURUS_GLB_RST_OFF);
+	pe->glb_saved = rtl_pe_glb_read(pe->ctrl, TAURUS_GLB_CFG_OFF);
+	rst_val = rtl_pe_glb_read(pe->ctrl, TAURUS_GLB_RST_OFF);
 	pe->reset_saved = rst_val;
 	pe->sram_saved = readl(pe->sram);
 
@@ -417,24 +443,39 @@ static void rtl_pe_reclaim_free_locked(struct rtl_pe_core *pe,
 {
 	struct rtl_pe_shm *shm = pe_shm(pe);
 	u32 *free_ring = pe_free_ring(pe);
-	u32 fprod;
+	u32 fprod, pending;
+	unsigned int budget = RTL_PE_POOL_SLOTS;
 
 	if (!shm || !free_ring)
 		return;
 
 	fprod = READ_ONCE(shm->free_prod);
 	dma_rmb();
-	while (pe->free_cons != fprod) {
+	pending = fprod - pe->free_cons;
+	if (unlikely(pending > RTL_PE_POOL_SLOTS)) {
+		dev_err_ratelimited(pe->ctrl->dev,
+				    "pe%u corrupt free_prod=%u (free_cons=%u, pending=%u); capping reclaim\n",
+				    pe->id, fprod, pe->free_cons, pending);
+	}
+	while (pe->free_cons != fprod && budget--) {
 		u32 sid = READ_ONCE(free_ring[pe->free_cons & RTL_PE_FREE_RING_MASK]);
 
 		pe->free_cons++;
 		if (likely(sid < RTL_PE_POOL_SLOTS)) {
-			if (pe->slot_skb[sid]) {
+			if (likely(pe->slot_skb[sid])) {
 				__skb_queue_tail(free_q, pe->slot_skb[sid]);
 				pe->slot_skb[sid] = NULL;
+				if (likely(pe->free_cnt < RTL_PE_POOL_SLOTS))
+					pe->free_stack[pe->free_cnt++] = (u16)sid;
+			} else {
+				dev_warn_ratelimited(pe->ctrl->dev,
+						     "pe%u duplicate/unowned free slot %u ignored\n",
+						     pe->id, sid);
 			}
-			if (likely(pe->free_cnt < RTL_PE_POOL_SLOTS))
-				pe->free_stack[pe->free_cnt++] = (u16)sid;
+		} else {
+			dev_warn_ratelimited(pe->ctrl->dev,
+					     "pe%u out-of-range free slot %u ignored\n",
+					     pe->id, sid);
 		}
 	}
 	WRITE_ONCE(shm->free_cons, pe->free_cons);
@@ -1014,7 +1055,6 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 	const struct firmware *fw = NULL;
 	struct rtl_pe_shm *shm;
 	u32 mbox_va, pe_hz, peaxi_hz, magic, w0, w1, e0, e1, atu_en;
-	void __iomem *bist;
 	unsigned int idx, i, atu_cnt;
 	int ret;
 
@@ -1098,9 +1138,7 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 	/* Ensure PE runs on independent FPLL (800 MHz) instead of sharing CPLL */
 	rtl_pe_ensure_fpll_clk(pe);
 
-	bist = pe->ctrl->glb + TAURUS_GLB_BIST_OFF;
-	writel(readl(bist) & ~TAURUS_BIST_PE_SRAM_BIT, bist);
-	readl(bist);
+	rtl_pe_glb_rmw(pe->ctrl, TAURUS_GLB_BIST_OFF, TAURUS_BIST_PE_SRAM_BIT, 0);
 
 	/* Prepare coherent memory: zero full 128 KiB, copy IMEM firmware & shadow tables */
 	memset(pe->mem, 0, RTL_PE_MEM_SIZE);
@@ -1342,9 +1380,12 @@ struct pe_core_attr {
 
 static ssize_t pe_core_attr_show(struct kobject *kobj, struct attribute *attr, char *buf)
 {
-	struct rtl_pe_core *pe = container_of(kobj, struct rtl_pe_core, kobj);
+	struct rtl_pe_kobj *pk = container_of(kobj, struct rtl_pe_kobj, kobj);
+	struct rtl_pe_core *pe = READ_ONCE(pk->pe);
 	struct pe_core_attr *pa = container_of(attr, struct pe_core_attr, attr);
 
+	if (!pe)
+		return -ENODEV;
 	if (!pa->show)
 		return -EIO;
 	return pa->show(pe, buf);
@@ -1353,9 +1394,12 @@ static ssize_t pe_core_attr_show(struct kobject *kobj, struct attribute *attr, c
 static ssize_t pe_core_attr_store(struct kobject *kobj, struct attribute *attr,
 				  const char *buf, size_t count)
 {
-	struct rtl_pe_core *pe = container_of(kobj, struct rtl_pe_core, kobj);
+	struct rtl_pe_kobj *pk = container_of(kobj, struct rtl_pe_kobj, kobj);
+	struct rtl_pe_core *pe = READ_ONCE(pk->pe);
 	struct pe_core_attr *pa = container_of(attr, struct pe_core_attr, attr);
 
+	if (!pe)
+		return -ENODEV;
 	if (!pa->store)
 		return -EIO;
 	return pa->store(pe, buf, count);
@@ -1847,114 +1891,143 @@ static ssize_t ipsec_sa_store(struct rtl_pe_core *pe, const char *buf, size_t co
 	struct rtl_pe_ipsec_sa sa;
 	struct rtl_pe_ipsec_sa *hw;
 	size_t len, klen;
-	u32 idx, spi, ldpid;
+	u32 idx, spi, ldpid, final_flags;
 	u8 ip_b[4];
-	int n, ret;
+	int n, err;
+	ssize_t ret = -EINVAL;
 
-	len = min(count, sizeof(tmp) - 1);
+	memset(&sa, 0, sizeof(sa));
+	if (count >= sizeof(tmp))
+		return -EINVAL;
+	len = count;
 	memcpy(tmp, buf, len);
 	tmp[len] = '\0';
 	n = rtl_pe_split_tokens(tmp, tok, ARRAY_SIZE(tok));
 	if (n < 1)
-		return -EINVAL;
+		goto out;
 
 	if (!strcmp(tok[0], "flush")) {
+		if (n != 1)
+			goto out;
 		mutex_lock(&pe->ctrl->lock);
-		memset(pe->ipsec_sas, 0, sizeof(pe->ipsec_sas));
 		hw = pe_ipsec_sas(pe);
 		if (hw) {
-			memset(hw, 0, sizeof(pe->ipsec_sas));
+			unsigned int i;
+
+			for (i = 0; i < RTL_PE_IPSEC_SA_MAX; i++)
+				WRITE_ONCE(hw[i].flags, 0U);
+			dma_wmb();
+			memzero_explicit(hw, sizeof(pe->ipsec_sas));
 			dma_wmb();
 		}
+		memzero_explicit(pe->ipsec_sas, sizeof(pe->ipsec_sas));
 		mutex_unlock(&pe->ctrl->lock);
-		return count;
+		ret = count;
+		goto out;
 	}
 
 	if (!strcmp(tok[0], "del")) {
 		if (n != 2 || kstrtou32(tok[1], 0, &idx) ||
 		    idx >= RTL_PE_IPSEC_SA_MAX)
-			return -EINVAL;
+			goto out;
 		mutex_lock(&pe->ctrl->lock);
-		memset(&pe->ipsec_sas[idx], 0, sizeof(sa));
 		hw = pe_ipsec_sas(pe);
 		if (hw) {
 			WRITE_ONCE(hw[idx].flags, 0U);
 			dma_wmb();
-			memset(&hw[idx], 0, sizeof(sa));
+			memzero_explicit(&hw[idx], sizeof(sa));
 			dma_wmb();
 		}
+		memzero_explicit(&pe->ipsec_sas[idx], sizeof(sa));
 		mutex_unlock(&pe->ctrl->lock);
-		return count;
+		ret = count;
+		goto out;
 	}
 
-	/* add <idx> <enc|dec> <gcm|cbc> <spi_hex> <src_v4> <dst_v4> <ldpid> <key_hex> [salt_hex] [dmac] [smac] */
+	/* add <idx> <enc|dec> <gcm> <spi_hex> <src_v4> <dst_v4> <ldpid> <key_hex> [salt_hex] [dmac] [smac] */
 	if (strcmp(tok[0], "add") || n < 9)
-		return -EINVAL;
+		goto out;
 	if (kstrtou32(tok[1], 0, &idx) || idx >= RTL_PE_IPSEC_SA_MAX)
-		return -EINVAL;
+		goto out;
 
-	memset(&sa, 0, sizeof(sa));
 	sa.flags = RTL_PE_SA_F_ACTIVE;
-	if (!strcmp(tok[2], "enc"))
+	if (!strcmp(tok[2], "enc")) {
 		sa.flags |= RTL_PE_SA_F_ENCRYPT;
-	else if (strcmp(tok[2], "dec"))
-		return -EINVAL;
+		sa.seq = 1U;
+	} else if (!strcmp(tok[2], "dec")) {
+		sa.seq = 0U;
+	} else {
+		goto out;
+	}
 
-	if (!strcmp(tok[3], "gcm"))
+	if (!strcmp(tok[3], "gcm")) {
 		sa.flags |= RTL_PE_SA_F_GCM;
-	else if (strcmp(tok[3], "cbc"))
-		return -EINVAL;
+	} else if (!strcmp(tok[3], "cbc")) {
+		dev_warn(pe->ctrl->dev,
+			 "pe%u: refusing unauthenticated AES-CBC SA (use AEAD gcm)\n",
+			 pe->id);
+		ret = -EOPNOTSUPP;
+		goto out;
+	} else {
+		goto out;
+	}
 
-	ret = kstrtou32(tok[4], 16, &spi);
-	if (ret || !spi)
-		return -EINVAL;
+	err = kstrtou32(tok[4], 16, &spi);
+	if (err || !spi)
+		goto out;
 	sa.spi = spi;
-	sa.seq = 1U;
 
 	if (!in4_pton(tok[5], -1, ip_b, -1, NULL))
-		return -EINVAL;
+		goto out;
 	memcpy(&sa.src_ip, ip_b, 4);
 	if (!in4_pton(tok[6], -1, ip_b, -1, NULL))
-		return -EINVAL;
+		goto out;
 	memcpy(&sa.dst_ip, ip_b, 4);
 
 	if (kstrtou32(tok[7], 0, &ldpid) || ldpid > 63U)
-		return -EINVAL;
+		goto out;
 	sa.out_ldpid = ldpid;
 
 	klen = strlen(tok[8]);
 	if (klen != 32 && klen != 48 && klen != 64)
-		return -EINVAL;
+		goto out;
 	if (hex2bin(sa.key, tok[8], klen / 2))
-		return -EINVAL;
+		goto out;
 	sa.keylen = (u32)(klen / 2);
 
 	if (n >= 10 && strcmp(tok[9], "-")) {
 		if (strlen(tok[9]) != 8 || hex2bin(sa.salt, tok[9], 4))
-			return -EINVAL;
+			goto out;
 	}
 	if (n >= 11 && strcmp(tok[10], "-")) {
 		if (!mac_pton(tok[10], sa.outer_dmac))
-			return -EINVAL;
+			goto out;
 	}
 	if (n >= 12 && strcmp(tok[11], "-")) {
 		if (!mac_pton(tok[11], sa.outer_smac))
-			return -EINVAL;
+			goto out;
 	}
 
+	final_flags = sa.flags;
 	mutex_lock(&pe->ctrl->lock);
 	pe->ipsec_sas[idx] = sa;
 	hw = pe_ipsec_sas(pe);
 	if (hw) {
+		sa.flags = 0U;
 		WRITE_ONCE(hw[idx].flags, 0U);
 		dma_wmb();
 		memcpy(&hw[idx], &sa, sizeof(sa));
 		dma_wmb();
-		WRITE_ONCE(hw[idx].flags, sa.flags);
+		WRITE_ONCE(hw[idx].flags, final_flags);
 		dma_wmb();
 	}
 	mutex_unlock(&pe->ctrl->lock);
-	return count;
+	ret = count;
+
+out:
+	memzero_explicit(tmp, sizeof(tmp));
+	memzero_explicit(&sa, sizeof(sa));
+	return ret;
 }
 
 static const char *rtl_pe_srv6_act_name(u32 act)
@@ -2106,6 +2179,7 @@ static ssize_t srv6_rule_store(struct rtl_pe_core *pe, const char *buf, size_t c
 	pe->srv6_rules[idx] = r;
 	hw = pe_srv6_rules(pe);
 	if (hw) {
+		r.active = 0U;
 		WRITE_ONCE(hw[idx].active, 0U);
 		dma_wmb();
 		memcpy(&hw[idx], &r, sizeof(r));
@@ -2208,7 +2282,12 @@ static struct attribute *pe_core_attrs[] = {
 };
 ATTRIBUTE_GROUPS(pe_core);
 
-static void pe_core_release(struct kobject *kobj) { }
+static void pe_core_release(struct kobject *kobj)
+{
+	struct rtl_pe_kobj *pk = container_of(kobj, struct rtl_pe_kobj, kobj);
+
+	kfree(pk);
+}
 
 static const struct kobj_type pe_core_ktype = {
 	.sysfs_ops = &pe_core_sysfs_ops,
@@ -2218,19 +2297,21 @@ static const struct kobj_type pe_core_ktype = {
 
 static ssize_t pe_clk_hz_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
+	struct rtl_pe_ctrl *ctrl = READ_ONCE(g_pe_ctrl);
 	u32 pe_hz = 0, peaxi_hz = 0;
 
-	if (g_pe_ctrl)
-		rtl_pe_read_clks(g_pe_ctrl, &pe_hz, &peaxi_hz);
+	if (ctrl)
+		rtl_pe_read_clks(ctrl, &pe_hz, &peaxi_hz);
 	return sysfs_emit(buf, "%u\n", pe_hz);
 }
 
 static ssize_t peaxi_clk_hz_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
+	struct rtl_pe_ctrl *ctrl = READ_ONCE(g_pe_ctrl);
 	u32 pe_hz = 0, peaxi_hz = 0;
 
-	if (g_pe_ctrl)
-		rtl_pe_read_clks(g_pe_ctrl, &pe_hz, &peaxi_hz);
+	if (ctrl)
+		rtl_pe_read_clks(ctrl, &pe_hz, &peaxi_hz);
 	return sysfs_emit(buf, "%u\n", peaxi_hz);
 }
 
@@ -2288,11 +2369,15 @@ static int rtl_pe_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ctrl->glb = devm_ioremap(&pdev->dev, TAURUS_GLB_BASE, TAURUS_GLB_SIZE);
+	ctrl->glb_regmap = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+	if (IS_ERR(ctrl->glb_regmap)) {
+		ctrl->glb_regmap = NULL;
+		ctrl->glb = devm_ioremap(&pdev->dev, TAURUS_GLB_BASE, TAURUS_GLB_SIZE);
+	}
 	ctrl->dma_base = devm_ioremap(&pdev->dev, TAURUS_DMA_LSO_BASE,
 				      TAURUS_DMA_LSO_SIZE);
 	sram_base = devm_ioremap(&pdev->dev, TAURUS_SRAM_BASE, TAURUS_SRAM_SIZE);
-	if (!ctrl->glb || !ctrl->dma_base || !sram_base)
+	if ((!ctrl->glb_regmap && !ctrl->glb) || !ctrl->dma_base || !sram_base)
 		return -ENOMEM;
 
 	ctrl->pe_clk = devm_clk_get_optional(&pdev->dev, "pe");
@@ -2329,7 +2414,7 @@ static int rtl_pe_probe(struct platform_device *pdev)
 		if (!pe->atu)
 			return -ENOMEM;
 		pe->sram = sram_base + TAURUS_SRAM_CORE_OFF(i);
-		pe->clk_gated = !!(readl(ctrl->glb + TAURUS_GLB_CFG_OFF) &
+		pe->clk_gated = !!(rtl_pe_glb_read(ctrl, TAURUS_GLB_CFG_OFF) &
 				   TAURUS_CFG_PD_OFFLOAD(i));
 	}
 
@@ -2355,13 +2440,22 @@ static int rtl_pe_probe(struct platform_device *pdev)
 
 	for (i = 0; i < RTL_PE_NUM_CORES; i++) {
 		struct rtl_pe_core *pe = &ctrl->cores[i];
+		struct rtl_pe_kobj *pk;
 
-		ret = kobject_init_and_add(&pe->kobj, &pe_core_ktype,
-					   ctrl->root_kobj, "pe%u", i);
-		if (ret) {
-			kobject_put(&pe->kobj);
+		pk = kzalloc(sizeof(*pk), GFP_KERNEL);
+		if (!pk) {
+			ret = -ENOMEM;
 			goto err_cores;
 		}
+		pk->pe = pe;
+		ret = kobject_init_and_add(&pk->kobj, &pe_core_ktype,
+					   ctrl->root_kobj, "pe%u", i);
+		if (ret) {
+			pk->pe = NULL;
+			kobject_put(&pk->kobj);
+			goto err_cores;
+		}
+		pe->pk = pk;
 	}
 
 	rtl_pe_read_clks(ctrl, &pe_hz, &peaxi_hz);
@@ -2371,8 +2465,12 @@ static int rtl_pe_probe(struct platform_device *pdev)
 
 err_cores:
 	while (i--) {
-		kobject_del(&ctrl->cores[i].kobj);
-		kobject_put(&ctrl->cores[i].kobj);
+		if (ctrl->cores[i].pk) {
+			kobject_del(&ctrl->cores[i].pk->kobj);
+			WRITE_ONCE(ctrl->cores[i].pk->pe, NULL);
+			kobject_put(&ctrl->cores[i].pk->kobj);
+			ctrl->cores[i].pk = NULL;
+		}
 	}
 	sysfs_remove_group(ctrl->root_kobj, &pe_root_group);
 err_root:
@@ -2391,8 +2489,12 @@ static void rtl_pe_remove(struct platform_device *pdev)
 	unsigned int i;
 
 	for (i = 0; i < RTL_PE_NUM_CORES; i++) {
-		kobject_del(&ctrl->cores[i].kobj);
-		kobject_put(&ctrl->cores[i].kobj);
+		if (ctrl->cores[i].pk) {
+			kobject_del(&ctrl->cores[i].pk->kobj);
+			WRITE_ONCE(ctrl->cores[i].pk->pe, NULL);
+			kobject_put(&ctrl->cores[i].pk->kobj);
+			ctrl->cores[i].pk = NULL;
+		}
 	}
 	sysfs_remove_group(ctrl->root_kobj, &pe_root_group);
 	kobject_put(ctrl->root_kobj);

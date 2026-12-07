@@ -1,3 +1,4 @@
+firmware/*.bin
 firmware/*.o
 firmware/*.elf
 kmod/*.o

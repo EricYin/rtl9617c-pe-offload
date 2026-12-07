@@ -1033,6 +1033,42 @@ export function get_rules(core_id) {
 	return { ok: true, core: c, ipsec_sas: sas, srv6_rules: s6s };
 }
 
+function is_valid_ipv4(ip) {
+	if (!match(ip, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/))
+		return false;
+	let octs = split(ip, '.');
+	if (length(octs) != 4)
+		return false;
+	for (let o in octs) {
+		if (length(o) > 3 || (length(o) > 1 && substr(o, 0, 1) == '0'))
+			return false;
+		let v = int(o);
+		if (v < 0 || v > 255)
+			return false;
+	}
+	return true;
+}
+
+function is_valid_ipv6_tok(addr) {
+	if (length(addr) < 2 || length(addr) > 39)
+		return false;
+	if (!match(addr, /^[0-9a-fA-F:]+$/) || index(addr, ':') < 0)
+		return false;
+	return true;
+}
+
+function is_valid_mac_tok(mac) {
+	return match(mac, /^[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}$/) != null;
+}
+
+function is_valid_idx(tok) {
+	return match(tok, /^([0-9]|1[0-5])$/) != null;
+}
+
+function is_valid_ldpid(tok) {
+	return match(tok, /^([0-9]|[1-5][0-9]|6[0-3])$/) != null;
+}
+
 export function write_ipsec_sa(core_id, cmd) {
 	let wifi = detect_wireless();
 	if (wifi.wfo_kernel_managed)
@@ -1040,12 +1076,47 @@ export function write_ipsec_sa(core_id, cmd) {
 
 	let c = int(core_id);
 	let s = trim('' + (cmd || ''));
-	if ((c != 0 && c != 1) || s == '' || match(s, /[\r\n]/))
+	if ((c != 0 && c != 1) || s == '' || length(s) > 300 || !match(s, /^[0-9a-zA-Z.:_ -]+$/))
 		return { ok: false, error: 'invalid ipsec_sa command' };
-	if (!match(s, /^(add|del|flush)(\s+.*)?$/))
+
+	let tok = split(s, /[ \t]+/);
+	let op = tok[0];
+	if (op == 'flush') {
+		if (length(tok) != 1)
+			return { ok: false, error: 'flush takes no arguments' };
+	} else if (op == 'del') {
+		if (length(tok) != 2 || !is_valid_idx(tok[1]))
+			return { ok: false, error: 'syntax: del <0..15>' };
+	} else if (op == 'add') {
+		if (length(tok) < 9 || length(tok) > 12)
+			return { ok: false, error: 'syntax: add <idx> <enc|dec> gcm <spi_hex> <src_v4> <dst_v4> <ldpid> <key_hex> [salt_hex|-] [dmac|-] [smac|-]' };
+		if (!is_valid_idx(tok[1]))
+			return { ok: false, error: 'invalid SA index (0..15)' };
+		if (tok[2] != 'enc' && tok[2] != 'dec')
+			return { ok: false, error: 'direction must be enc or dec' };
+		if (tok[3] != 'gcm')
+			return { ok: false, error: 'only AEAD gcm mode is supported' };
+		if (!match(tok[4], /^(0[xX])?[0-9a-fA-F]{1,8}$/) || match(tok[4], /^(0[xX])?0+$/))
+			return { ok: false, error: 'invalid non-zero hex SPI' };
+		if (!is_valid_ipv4(tok[5]) || !is_valid_ipv4(tok[6]))
+			return { ok: false, error: 'invalid outer IPv4 address' };
+		if (!is_valid_ldpid(tok[7]))
+			return { ok: false, error: 'invalid egress LDPID (0..63)' };
+		if (!match(tok[8], /^([0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/))
+			return { ok: false, error: 'AES key must be 32, 48, or 64 hex chars' };
+		if (length(tok) >= 10 && tok[9] != '-' && !match(tok[9], /^[0-9a-fA-F]{8}$/))
+			return { ok: false, error: 'GCM salt must be 8 hex chars or -' };
+		if (length(tok) >= 11 && tok[10] != '-' && !is_valid_mac_tok(tok[10]))
+			return { ok: false, error: 'invalid outer DMAC' };
+		if (length(tok) >= 12 && tok[11] != '-' && !is_valid_mac_tok(tok[11]))
+			return { ok: false, error: 'invalid outer SMAC' };
+	} else {
 		return { ok: false, error: 'command must start with add, del, or flush' };
+	}
+
+	let norm = join(' ', tok);
 	let path = sprintf('%s/pe%d/ipsec_sa', SYS_ROOT, c);
-	if (!write_str(path, s))
+	if (!write_str(path, norm))
 		return { ok: false, error: 'failed to program PE IPsec SA (check syntax and driver version)' };
 	return { ok: true, core: c };
 }
@@ -1057,12 +1128,50 @@ export function write_srv6_rule(core_id, cmd) {
 
 	let c = int(core_id);
 	let s = trim('' + (cmd || ''));
-	if ((c != 0 && c != 1) || s == '' || match(s, /[\r\n]/))
+	if ((c != 0 && c != 1) || s == '' || length(s) > 360 || !match(s, /^[0-9a-zA-Z.:/_ -]+$/))
 		return { ok: false, error: 'invalid srv6_rule command' };
-	if (!match(s, /^(add|del|flush)(\s+.*)?$/))
+
+	let tok = split(s, /[ \t]+/);
+	let op = tok[0];
+	if (op == 'flush') {
+		if (length(tok) != 1)
+			return { ok: false, error: 'flush takes no arguments' };
+	} else if (op == 'del') {
+		if (length(tok) != 2 || !is_valid_idx(tok[1]))
+			return { ok: false, error: 'syntax: del <0..15>' };
+	} else if (op == 'add') {
+		if (length(tok) < 5 || length(tok) > 10)
+			return { ok: false, error: 'syntax: add <idx> <end|encap|decap> <dst_v6>[/<plen>] <ldpid> [src_v6|-] [sid0|-] [sid1|-] [dmac|-] [smac|-]' };
+		if (!is_valid_idx(tok[1]))
+			return { ok: false, error: 'invalid SRv6 rule index (0..15)' };
+		if (tok[2] != 'end' && tok[2] != 'encap' && tok[2] != 'decap')
+			return { ok: false, error: 'action must be end, encap, or decap' };
+		let dst_parts = split(tok[3], '/');
+		if (length(dst_parts) > 2 || !is_valid_ipv6_tok(dst_parts[0]))
+			return { ok: false, error: 'invalid IPv6 destination prefix' };
+		if (length(dst_parts) == 2) {
+			if (!match(dst_parts[1], /^[0-9]{1,3}$/) || int(dst_parts[1]) < 0 || int(dst_parts[1]) > 128)
+				return { ok: false, error: 'invalid IPv6 prefix length (0..128)' };
+		}
+		if (!is_valid_ldpid(tok[4]))
+			return { ok: false, error: 'invalid egress LDPID (0..63)' };
+		for (let i = 5; i <= 7 && i < length(tok); i++) {
+			if (tok[i] != '-' && !is_valid_ipv6_tok(tok[i]))
+				return { ok: false, error: 'invalid IPv6 address argument' };
+		}
+		if (tok[2] == 'encap' && (length(tok) < 7 || tok[6] == '-'))
+			return { ok: false, error: 'encap requires at least sid0' };
+		if (length(tok) >= 9 && tok[8] != '-' && !is_valid_mac_tok(tok[8]))
+			return { ok: false, error: 'invalid outer DMAC' };
+		if (length(tok) >= 10 && tok[9] != '-' && !is_valid_mac_tok(tok[9]))
+			return { ok: false, error: 'invalid outer SMAC' };
+	} else {
 		return { ok: false, error: 'command must start with add, del, or flush' };
+	}
+
+	let norm = join(' ', tok);
 	let path = sprintf('%s/pe%d/srv6_rule', SYS_ROOT, c);
-	if (!write_str(path, s))
+	if (!write_str(path, norm))
 		return { ok: false, error: 'failed to program PE SRv6 rule (check syntax and driver version)' };
 	return { ok: true, core: c };
 }

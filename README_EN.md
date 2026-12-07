@@ -82,7 +82,7 @@ src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
 
 Select `Network → rtl9617c-pe-offload` (and recommended UI `LuCI → Applications → luci-app-rtl9617c-pe`) in `make menuconfig`.
 
-> Pass `RTL9617C_PE_REBUILD_FW=1` during build to recompile the bare-metal MIPS-I firmware (`pe-offload.bin`) from source.
+> The bare-metal MIPS-I firmware (`pe-offload.bin`) is **always compiled from source** during package build (requires host `clang`, `lld`, `llvm-objcopy`, and `llvm-objdump`, e.g., `clang-18 lld-18 llvm-18`), with automatic Taroko MIPS-I ISA validation and 32 KiB IMEM size verification; no prebuilt binary is tracked in git.
 
 ---
 

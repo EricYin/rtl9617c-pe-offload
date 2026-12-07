@@ -31,10 +31,12 @@ define Package/rtl9617c-pe-offload
 endef
 
 define Package/rtl9617c-pe-offload/description
-  Standalone bare-metal Taroko MIPS-I firmware, UCI orchestrator, and rpcd/ubus
-  telemetry service for Realtek RTL9617C (Taurus) PE0/PE1 coprocessors.
-  Supports non-exclusive feature bitmask offloading, live utilization telemetry,
-  automatic clock power-gating when idle, and wireless WFO mode handoff.
+  Standalone bare-metal Taroko MIPS-I firmware (compiled strictly from source
+  during package build with clang/lld and validated for Taroko ISA compatibility),
+  UCI orchestrator, and rpcd/ubus telemetry service for Realtek RTL9617C (Taurus)
+  PE0/PE1 coprocessors. Supports non-exclusive feature bitmask offloading, live
+  utilization telemetry, automatic clock power-gating when idle, and wireless WFO
+  mode handoff.
 endef
 
 define Package/rtl9617c-pe-offload/conffiles
@@ -49,14 +51,8 @@ endef
 
 define Build/Compile
 	+$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kmod" modules
-	@if [ "$(RTL9617C_PE_REBUILD_FW)" = "1" ]; then \
-		rm -rf $(PKG_BUILD_DIR)/firmware.build && \
-		$(CP) $(PKG_BUILD_DIR)/firmware $(PKG_BUILD_DIR)/firmware.build && \
-		env -u CFLAGS -u ASFLAGS -u LDFLAGS -u MAKEFLAGS $(MAKE) -C $(PKG_BUILD_DIR)/firmware.build clean all && \
-		$(CP) $(PKG_BUILD_DIR)/firmware.build/pe-offload.bin $(PKG_BUILD_DIR)/firmware/pe-offload.bin; \
-	else \
-		test -f $(PKG_BUILD_DIR)/firmware/pe-offload.bin; \
-	fi
+	env -u CFLAGS -u ASFLAGS -u LDFLAGS -u CPPFLAGS -u MAKEFLAGS \
+		$(MAKE) -C $(PKG_BUILD_DIR)/firmware clean all
 endef
 
 define Package/rtl9617c-pe-offload/install

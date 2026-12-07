@@ -84,7 +84,7 @@ src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
 - `Network → rtl9617c-pe-offload`（自动拉取 `kmod-rtl9617c-pe`）
 - （推荐配套）`LuCI → Applications → luci-app-rtl9617c-pe`
 
-> 若需从源码重新编译裸机 MIPS-I 固件，在编译命令中传入 `RTL9617C_PE_REBUILD_FW=1` 即可调用工具链全量重建 `pe-offload.bin`。
+> 裸机 MIPS-I 固件 `pe-offload.bin` 在构建阶段**强制由源码实时编译**（需宿主机安装 `clang`、`lld` 与 `llvm-objcopy`/`llvm-objdump`，例如 `clang-18 lld-18 llvm-18`），并自动执行 Taroko MIPS-I 指令集兼容性校验与 32 KiB IMEM 体积检查，仓库不再内置预编译二进制产物。
 
 ---
 

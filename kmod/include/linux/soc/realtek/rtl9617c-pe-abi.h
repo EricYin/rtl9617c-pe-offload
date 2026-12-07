@@ -148,7 +148,10 @@ struct rtl_pe_ipsec_sa {
 	u8  salt[4];		/* +0x40: 4B RFC4106 GCM salt */
 	u8  outer_dmac[6];	/* +0x44: outer Ethernet DMAC (for encap) */
 	u8  outer_smac[6];	/* +0x4A: outer Ethernet SMAC (for encap) */
-	u8  pad[48];		/* +0x50..+0x7F */
+	u32 replay_hi;		/* +0x50: highest authenticated ESP seq seen */
+	u32 replay_win_lo;	/* +0x54: 64-bit anti-replay bitmap [31:0] */
+	u32 replay_win_hi;	/* +0x58: 64-bit anti-replay bitmap [63:32] */
+	u8  pad[36];		/* +0x5C..+0x7F */
 };
 
 /* Hardware SRv6 policy entry (128 bytes, naturally aligned) */
