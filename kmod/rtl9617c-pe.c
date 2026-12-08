@@ -115,12 +115,41 @@
 #define TAURUS_SRAM_ISO_BIT		BIT(5)
 
 /* Taurus SoC variant decoding.  chip_id 0x6706 is the shared CA8277C family;
- * the marketing part is decoded from chipmode & 0xfff0 by soc-taurus.c. */
+ * the marketing part is decoded from chipmode & 0xfff0 matching soc-taurus.c. */
 #define TAURUS_CHIP_ID_CA8277C		0x6706U
 #define TAURUS_VENDOR_ID_REALTEK	0x08f3U
 #define TAURUS_CHIPMODE_MASK		0xfff0U
-#define TAURUS_MODE_RTL9617C		0x0020U
-#define TAURUS_MODE_RTL9607DM		0x0210U
+
+static const char *rtl_pe_soc_variant_name(u32 vendor, u32 chip, u32 mode,
+					   const char *fallback)
+{
+	static const struct {
+		u32 mode;
+		const char *name;
+	} table[] = {
+		{ 0x000U, "CA8277C" },
+		{ 0x010U, "RTL9617C-VW" },
+		{ 0x020U, "RTL9617C" },
+		{ 0x030U, "RTL9615C" },
+		{ 0x040U, "RTL9607DQ" },
+		{ 0x080U, "RTL8198XB" },
+		{ 0x100U, "RTL9619" },
+		{ 0x110U, "RTL9619C" },
+		{ 0x210U, "RTL9607DM" },
+		{ 0x220U, "RTL9607DS" },
+		{ 0x240U, "RTL9617CM" },
+		{ 0x280U, "RTL9607DM" },
+	};
+	unsigned int i;
+
+	if (vendor != TAURUS_VENDOR_ID_REALTEK || chip != TAURUS_CHIP_ID_CA8277C)
+		return fallback;
+	for (i = 0; i < ARRAY_SIZE(table); i++) {
+		if (table[i].mode == mode)
+			return table[i].name;
+	}
+	return fallback;
+}
 
 enum rtl_pe_state {
 	RTL_PE_STOPPED = 0,
@@ -2694,16 +2723,13 @@ static ssize_t peaxi_clk_hz_show(struct kobject *kobj, struct kobj_attribute *at
 static ssize_t soc_id_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	struct rtl_pe_ctrl *ctrl = READ_ONCE(g_pe_ctrl);
-	const char *name = "unknown";
 
 	if (ctrl && ctrl->soc_known) {
-		if (ctrl->soc_vendor == TAURUS_VENDOR_ID_REALTEK &&
-		    ctrl->soc_chip == TAURUS_CHIP_ID_CA8277C) {
-			if (ctrl->soc_mode == TAURUS_MODE_RTL9617C)
-				name = "RTL9617C";
-			else if (ctrl->soc_mode == TAURUS_MODE_RTL9607DM)
-				name = "RTL9607DM";
-		}
+		const char *name = rtl_pe_soc_variant_name(ctrl->soc_vendor,
+							   ctrl->soc_chip,
+							   ctrl->soc_mode,
+							   "unknown");
+
 		return sysfs_emit(buf, "name=%s vendor=%03x chip=%04x mode=%03x\n",
 				  name, ctrl->soc_vendor, ctrl->soc_chip, ctrl->soc_mode);
 	}
@@ -2791,14 +2817,11 @@ static int rtl_pe_probe(struct platform_device *pdev)
 		}
 	}
 	if (ctrl->soc_known) {
-		const char *name = "unknown-Taurus";
-		if (ctrl->soc_vendor == TAURUS_VENDOR_ID_REALTEK &&
-		    ctrl->soc_chip == TAURUS_CHIP_ID_CA8277C) {
-			if (ctrl->soc_mode == TAURUS_MODE_RTL9617C)
-				name = "RTL9617C";
-			else if (ctrl->soc_mode == TAURUS_MODE_RTL9607DM)
-				name = "RTL9607DM";
-		}
+		const char *name = rtl_pe_soc_variant_name(ctrl->soc_vendor,
+							   ctrl->soc_chip,
+							   ctrl->soc_mode,
+							   "unknown-Taurus");
+
 		dev_info(&pdev->dev,
 			 "Taurus variant %s (vendor=%03x chip=%04x mode=%03x); "
 			 "ATU map is hardware-specific, verify before enabling offload\n",
