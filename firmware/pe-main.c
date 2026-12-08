@@ -292,7 +292,7 @@ static void log_puts(volatile struct rtl_pe_shm *shm, volatile char *ring, const
 
 static void log_hex32(volatile struct rtl_pe_shm *shm, volatile char *ring, u32 v)
 {
-	static const char hex[16] = "0123456789abcdef";
+	static const char hex[17] = "0123456789abcdef";
 	int shift;
 
 	log_putc(shm, ring, '0');
