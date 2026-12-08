@@ -45,6 +45,7 @@
 #include <linux/workqueue.h>
 
 #include <linux/soc/realtek/rtl9617c-pe-abi.h>
+#include <linux/soc/realtek/taurus-soc.h>
 #if defined(RTL9617C_PE_HAS_NI_TX_HOOK) || defined(RTL9617C_PE_HAS_QM_RX)
 #include "rtl9617c_ni.h"
 #endif
@@ -112,6 +113,14 @@
 #define TAURUS_PEDIV_OFFLOAD_SEL_BIT	BIT(6)
 #define TAURUS_FPLL_RSTB_MASK		(0x3U << 10)
 #define TAURUS_SRAM_ISO_BIT		BIT(5)
+
+/* Taurus SoC variant decoding.  chip_id 0x6706 is the shared CA8277C family;
+ * the marketing part is decoded from chipmode & 0xfff0 by soc-taurus.c. */
+#define TAURUS_CHIP_ID_CA8277C		0x6706U
+#define TAURUS_VENDOR_ID_REALTEK	0x08f3U
+#define TAURUS_CHIPMODE_MASK		0xfff0U
+#define TAURUS_MODE_RTL9617C		0x0020U
+#define TAURUS_MODE_RTL9607DM		0x0210U
 
 enum rtl_pe_state {
 	RTL_PE_STOPPED = 0,
@@ -203,6 +212,12 @@ struct rtl_pe_enc_fp {
 
 struct rtl_pe_ctrl {
 	struct device *dev;
+	/* Taurus variant identity from soc-taurus.c (vendor 0x8f3, chip 0x6706,
+	 * masked chipmode 0x020 = RTL9617C, 0x210 = RTL9607DM). */
+	u32 soc_vendor;
+	u32 soc_chip;
+	u32 soc_mode;
+	bool soc_known;
 	struct regmap *glb_regmap;
 	void __iomem *glb;
 	void __iomem *dma_base;
@@ -219,6 +234,15 @@ struct rtl_pe_ctrl {
 	unsigned int enc_hist_count;
 	unsigned int enc_hist_next;
 	struct rtl_pe_core cores[RTL_PE_NUM_CORES];
+};
+
+/* ATU input/output window pairs used by rtl_pe_start_locked().  Kept at file
+ * scope so the sysfs atu_map node reports exactly what the driver programs. */
+static const u32 rtl_pe_atu_in[8] = {
+	0x1fc0, 0x1000, 0x1100, 0x1200, 0x1300, 0x0fc0, 0x1400, 0x1500
+};
+static const u32 rtl_pe_atu_out[8] = {
+	0, 0xf430, 0xa040, 0xb040, 0xf700, 0, 0, 0
 };
 
 static struct rtl_pe_ctrl *g_pe_ctrl;
@@ -1245,8 +1269,8 @@ static bool rtl_pe_fw_name_valid(const char *name)
 
 static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 {
-	static const u32 atu_in[8]      = { 0x1fc0, 0x1000, 0x1100, 0x1200, 0x1300, 0x0fc0, 0x1400, 0x1500 };
-	static const u32 atu_out_wfo[8] = { 0, 0xf430, 0xa040, 0xb040, 0xf700, 0, 0, 0 };
+	const u32 *atu_in = rtl_pe_atu_in;
+	const u32 *atu_out_wfo = rtl_pe_atu_out;
 	const struct firmware *fw = NULL;
 	struct rtl_pe_shm *shm;
 	u32 mbox_va, pe_hz, peaxi_hz, magic, w0, w1, e0, e1, atu_en;
@@ -2667,12 +2691,48 @@ static ssize_t peaxi_clk_hz_show(struct kobject *kobj, struct kobj_attribute *at
 	return sysfs_emit(buf, "%u\n", peaxi_hz);
 }
 
+static ssize_t soc_id_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	struct rtl_pe_ctrl *ctrl = READ_ONCE(g_pe_ctrl);
+	const char *name = "unknown";
+
+	if (ctrl && ctrl->soc_known) {
+		if (ctrl->soc_vendor == TAURUS_VENDOR_ID_REALTEK &&
+		    ctrl->soc_chip == TAURUS_CHIP_ID_CA8277C) {
+			if (ctrl->soc_mode == TAURUS_MODE_RTL9617C)
+				name = "RTL9617C";
+			else if (ctrl->soc_mode == TAURUS_MODE_RTL9607DM)
+				name = "RTL9607DM";
+		}
+		return sysfs_emit(buf, "name=%s vendor=%03x chip=%04x mode=%03x\n",
+				  name, ctrl->soc_vendor, ctrl->soc_chip, ctrl->soc_mode);
+	}
+	return sysfs_emit(buf, "name=unknown vendor=000 chip=0000 mode=000\n");
+}
+
+static ssize_t atu_map_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	int len = 0;
+	unsigned int i;
+
+	/* Report the fixed ATU window template; per-core code/pool windows are
+	 * patched at start with DMA addresses and are not represented here. */
+	for (i = 0; i < ARRAY_SIZE(rtl_pe_atu_in); i++)
+		len += sysfs_emit_at(buf, len, "atu%u in=0x%04x out=0x%04x\n",
+				     i, rtl_pe_atu_in[i], rtl_pe_atu_out[i]);
+	return len;
+}
+
 static struct kobj_attribute pe_clk_hz_attr = __ATTR_RO(pe_clk_hz);
 static struct kobj_attribute peaxi_clk_hz_attr = __ATTR_RO(peaxi_clk_hz);
+static struct kobj_attribute soc_id_attr = __ATTR_RO(soc_id);
+static struct kobj_attribute atu_map_attr = __ATTR_RO(atu_map);
 
 static struct attribute *pe_root_attrs[] = {
 	&pe_clk_hz_attr.attr,
 	&peaxi_clk_hz_attr.attr,
+	&soc_id_attr.attr,
+	&atu_map_attr.attr,
 	NULL,
 };
 
@@ -2716,6 +2776,34 @@ static int rtl_pe_probe(struct platform_device *pdev)
 	ctrl->dev = &pdev->dev;
 	mutex_init(&ctrl->lock);
 	INIT_DELAYED_WORK(&ctrl->wdt_work, rtl_pe_wdt_fn);
+
+	/* Identify the Taurus variant.  When SoC identity is unavailable, keep
+	 * the historical behaviour; when available, expose it via sysfs so the
+	 * ATU map can be correlated with the actual silicon. */
+	{
+		struct taurus_soc_data soc;
+
+		if (!taurus_soc_data_get(&soc)) {
+			ctrl->soc_vendor = soc.vendor_id;
+			ctrl->soc_chip = soc.chip_id;
+			ctrl->soc_mode = soc.chipmode & TAURUS_CHIPMODE_MASK;
+			ctrl->soc_known = true;
+		}
+	}
+	if (ctrl->soc_known) {
+		const char *name = "unknown-Taurus";
+		if (ctrl->soc_vendor == TAURUS_VENDOR_ID_REALTEK &&
+		    ctrl->soc_chip == TAURUS_CHIP_ID_CA8277C) {
+			if (ctrl->soc_mode == TAURUS_MODE_RTL9617C)
+				name = "RTL9617C";
+			else if (ctrl->soc_mode == TAURUS_MODE_RTL9607DM)
+				name = "RTL9607DM";
+		}
+		dev_info(&pdev->dev,
+			 "Taurus variant %s (vendor=%03x chip=%04x mode=%03x); "
+			 "ATU map is hardware-specific, verify before enabling offload\n",
+			 name, ctrl->soc_vendor, ctrl->soc_chip, ctrl->soc_mode);
+	}
 
 	ret = dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
@@ -2813,8 +2901,9 @@ static int rtl_pe_probe(struct platform_device *pdev)
 	}
 
 	rtl_pe_read_clks(ctrl, &pe_hz, &peaxi_hz);
-	dev_info(&pdev->dev, "RTL9617C dual Taroko MIPS32 PE data-plane driver ready (PE %u MHz, AXI %u MHz)\n",
-		 pe_hz / 1000000U, peaxi_hz / 1000000U);
+	dev_info(&pdev->dev, "Taurus dual Taroko MIPS32 PE data-plane driver ready (PE %u MHz, AXI %u MHz, soc_mode=%03x)\n",
+		 pe_hz / 1000000U, peaxi_hz / 1000000U,
+		 ctrl->soc_known ? ctrl->soc_mode : 0U);
 	return 0;
 
 err_cores:
