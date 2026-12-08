@@ -779,7 +779,7 @@ static int rtl_pe_ni_tx_hook(struct net_device *owner, struct sk_buff *skb,
 	struct rtl_pe_tx_desc *tx_ring;
 	u32 *free_ring;
 	u32 ldpid = (header_low >> 3) & 0x3fU;
-	u32 next_prod, low_val;
+	u32 low_val;
 	unsigned int pad_len, wire_len;
 	unsigned long flags;
 	bool is_mcast, is_wan;
@@ -826,8 +826,8 @@ static int rtl_pe_ni_tx_hook(struct net_device *owner, struct sk_buff *skb,
 
 	rtl_pe_reclaim_free_locked(pe, &free_q);
 
-	next_prod = (pe->tx_prod + 1U) & RTL_PE_TX_RING_MASK;
-	if (unlikely(!pe->free_cnt || next_prod == READ_ONCE(shm->tx_cons))) {
+	if (unlikely(!pe->free_cnt ||
+		     (u32)(pe->tx_prod - READ_ONCE(shm->tx_cons)) >= RTL_PE_TX_RING_SIZE)) {
 		pe->dp_tx_bypass++;
 		spin_unlock_irqrestore(&pe->dp_lock, flags);
 		rtl_pe_drain_skb_list(&free_q, false);
@@ -896,10 +896,14 @@ static int rtl_pe_ni_tx_hook(struct net_device *owner, struct sk_buff *skb,
 	return 0;
 }
 
+static int rtl_pe_table_quiesce_begin_locked(struct rtl_pe_core *pe);
+static void rtl_pe_table_quiesce_end_locked(struct rtl_pe_core *pe);
+
 static int rtl_pe_push_dp_reset_locked(struct rtl_pe_core *pe)
 {
 	struct rtl_pe_shm *shm = pe_shm(pe);
 	u32 seq, ack;
+	int qret;
 
 	if (pe->state != RTL_PE_RUNNING || !shm)
 		return 0;
@@ -908,6 +912,13 @@ static int rtl_pe_push_dp_reset_locked(struct rtl_pe_core *pe)
 	rtl_pe_update_routes_locked(pe->ctrl);
 	synchronize_rcu();
 	hrtimer_cancel(&pe->dp_reclaim_timer);
+
+	/* Pause PE before zeroing pe_dma_ring() and re-arming the DMA VP so the
+	 * firmware cannot commit descriptors against zeroed entries. On release,
+	 * PE restarts its main loop and consumes dp_seq before touching DMA. */
+	qret = rtl_pe_table_quiesce_begin_locked(pe);
+	if (qret)
+		return qret;
 
 	rtl_pe_dp_reset_host_rings(pe);
 	rtl_pe_dma_vp_arm_locked(pe);
@@ -925,6 +936,10 @@ static int rtl_pe_push_dp_reset_locked(struct rtl_pe_core *pe)
 	dma_wmb();
 	WRITE_ONCE(shm->dp_seq, seq);
 	dma_wmb();
+
+	rtl_pe_table_quiesce_end_locked(pe);
+	if (pe->state != RTL_PE_RUNNING)
+		return -ETIMEDOUT;
 
 	if (read_poll_timeout(READ_ONCE, ack, ack == seq, 100, 50000, false,
 			      shm->dp_ack_seq))
@@ -1081,8 +1096,13 @@ static void rtl_pe_table_quiesce_end_locked(struct rtl_pe_core *pe)
 	WRITE_ONCE(shm->tbl_quiesce_req, 0U);
 	dma_wmb();
 	if (read_poll_timeout(READ_ONCE, ack, ack == 0U, 50, 50000, false,
-			      shm->tbl_quiesce_ack))
-		dev_warn(pe->ctrl->dev, "pe%u table quiesce release ack timeout\n", pe->id);
+			      shm->tbl_quiesce_ack)) {
+		dev_err(pe->ctrl->dev,
+			"pe%u table quiesce release ack timeout; halting PE to prevent stale ack\n",
+			pe->id);
+		pe->state = RTL_PE_FAULT;
+		rtl_pe_hw_stop_locked(pe, true);
+	}
 }
 
 static void rtl_pe_ipsec_on_stop_locked(struct rtl_pe_core *pe, bool clean_stop)
@@ -1721,7 +1741,7 @@ static ssize_t feature_mask_show(struct rtl_pe_core *pe, char *buf)
 static ssize_t feature_mask_store(struct rtl_pe_core *pe, const char *buf, size_t count)
 {
 	u32 mask;
-	bool want_crypto, release_after = false;
+	bool want_crypto, acquired_crypto = false, release_after = false;
 	int ret;
 
 	ret = kstrtou32(buf, 0, &mask);
@@ -1741,6 +1761,8 @@ static ssize_t feature_mask_store(struct rtl_pe_core *pe, const char *buf, size_
 				mutex_unlock(&pe->ctrl->lock);
 				return ret;
 			}
+			if (!ret)
+				acquired_crypto = true;
 		} else if (!want_crypto && pe->crypto_owned) {
 			release_after = true;
 		}
@@ -1752,7 +1774,13 @@ static ssize_t feature_mask_store(struct rtl_pe_core *pe, const char *buf, size_
 	else
 		ret = 0;
 
-	if (release_after) {
+	if (acquired_crypto && ret) {
+		dev_err(pe->ctrl->dev,
+			"pe%u config ack timeout acquiring crypto; halting PE to release HW engine\n",
+			pe->id);
+		pe->state = RTL_PE_FAULT;
+		rtl_pe_hw_stop_locked(pe, true);
+	} else if (release_after) {
 		if (ret) {
 			dev_err(pe->ctrl->dev,
 				"pe%u config ack timeout releasing crypto; halting PE first\n",
@@ -1760,7 +1788,19 @@ static ssize_t feature_mask_store(struct rtl_pe_core *pe, const char *buf, size_
 			pe->state = RTL_PE_FAULT;
 			rtl_pe_hw_stop_locked(pe, true);
 		} else {
-			rtl_pe_crypto_release_locked(pe);
+			/* Wipe plaintext SA keys & crypto scratch buffers even when PE stays up */
+			if (!rtl_pe_table_quiesce_begin_locked(pe)) {
+				if (pe->mem) {
+					memzero_explicit(pe_ipsec_sas(pe), sizeof(pe->ipsec_sas));
+					memzero_explicit((u8 *)pe->mem + RTL_PE_CRYPTO_SCRATCH_OFF, 2048);
+					memzero_explicit((u8 *)pe->mem + RTL_PE_CRYPTO_TMP_OFF, 2048);
+					dma_wmb();
+				}
+				rtl_pe_table_quiesce_end_locked(pe);
+			}
+			memzero_explicit(pe->ipsec_sas, sizeof(pe->ipsec_sas));
+			if (pe->crypto_owned)
+				rtl_pe_crypto_release_locked(pe);
 		}
 	}
 	mutex_unlock(&pe->ctrl->lock);

@@ -638,7 +638,7 @@ export function apply() {
 			write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '0');
 		} else if (cur_state == 'running' && !(m & (1 << 1))) {
 			let cur_mask_s = read_str(sprintf('%s/pe%d/feature_mask', SYS_ROOT, c));
-			let cur_mask = cur_mask_s ? int(cur_mask_s) : 0;
+			let cur_mask = cur_mask_s ? hex(cur_mask_s) : 0;
 			if (cur_mask & (1 << 1)) {
 				if (!write_str(sprintf('%s/pe%d/feature_mask', SYS_ROOT, c), sprintf('0x%x', cur_mask & ~(1 << 1))))
 					return { ok: false, error: sprintf('failed to release ipsec on pe%d', c) };
