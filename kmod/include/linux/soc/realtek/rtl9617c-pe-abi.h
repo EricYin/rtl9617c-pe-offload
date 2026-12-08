@@ -214,7 +214,7 @@ struct rtl_pe_shm {
 	u32 test_iter;		/* +0x50: iteration count for self-test */
 	u32 test_seq;		/* +0x54: incremented by ARM to trigger self-test */
 	u32 pe_dma;		/* +0x58: physical base of 128 KiB PE memory */
-	u32 reserved_ctrl;	/* +0x5C */
+	u32 tbl_quiesce_req;	/* +0x5C: 1 = ARM requests pause of SA/SRv6 access */
 
 	/* +0x60: PE -> ARM live telemetry */
 	u32 ack_seq;		/* +0x60: mirrors cmd_seq when applied */
@@ -267,6 +267,9 @@ struct rtl_pe_shm {
 
 	/* Small 1 KiB self-test scratch payload */
 	u8 test_buf[1024];
+
+	/* Table-quiesce handshake ack (appended after test_buf to keep offsets stable) */
+	u32 tbl_quiesce_ack;	/* 1 when PE paused outside SA/SRv6 datapath */
 };
 
 #endif /* _RTL9617C_PE_ABI_H */

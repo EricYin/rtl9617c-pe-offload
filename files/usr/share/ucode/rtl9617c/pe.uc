@@ -626,28 +626,45 @@ export function apply() {
 			masks[fc.pe] |= (1 << f.bit);
 	}
 
+	/* Pass 1: stop idle cores and release IPsec/crypto on any core losing it first
+	 * so moving IPsec from PE1 -> PE0 never races on exclusive HW crypto ownership. */
 	for (let c = 0; c < 2; c++) {
 		let m = masks[c];
+		let cur_state = read_str(sprintf('%s/pe%d/state', SYS_ROOT, c));
 		if (m == 0) {
 			/* Auto power-down idle PE clock to save energy */
 			write_str(sprintf('%s/pe%d/feature_mask', SYS_ROOT, c), '0x0');
 			write_str(sprintf('%s/pe%d/mode', SYS_ROOT, c), 'off');
 			write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '0');
-		} else {
-			let cur_state = read_str(sprintf('%s/pe%d/state', SYS_ROOT, c));
-			let cur_fw = read_str(sprintf('%s/pe%d/firmware', SYS_ROOT, c));
-			if (cur_state == 'running' && cur_fw != FW_OFFLOAD)
-				write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '0');
-
-			write_str(sprintf('%s/pe%d/firmware', SYS_ROOT, c), FW_OFFLOAD);
-			write_str(sprintf('%s/pe%d/mode', SYS_ROOT, c), 'offload');
-			for (let pk, _spec in PARAM_DEFAULTS)
-				write_str(sprintf('%s/pe%d/%s', SYS_ROOT, c, pk), sprintf('%d', cfg.params[pk]));
-			write_str(sprintf('%s/pe%d/feature_mask', SYS_ROOT, c), sprintf('0x%x', m));
-			if (cur_state != 'running' || cur_fw != FW_OFFLOAD) {
-				if (!write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '1'))
-					return { ok: false, error: sprintf('failed to start pe%d', c) };
+		} else if (cur_state == 'running' && !(m & (1 << 1))) {
+			let cur_mask_s = read_str(sprintf('%s/pe%d/feature_mask', SYS_ROOT, c));
+			let cur_mask = cur_mask_s ? int(cur_mask_s) : 0;
+			if (cur_mask & (1 << 1)) {
+				if (!write_str(sprintf('%s/pe%d/feature_mask', SYS_ROOT, c), sprintf('0x%x', cur_mask & ~(1 << 1))))
+					return { ok: false, error: sprintf('failed to release ipsec on pe%d', c) };
 			}
+		}
+	}
+
+	/* Pass 2: configure parameters, feature masks, and start active cores */
+	for (let c = 0; c < 2; c++) {
+		let m = masks[c];
+		if (m == 0)
+			continue;
+		let cur_state = read_str(sprintf('%s/pe%d/state', SYS_ROOT, c));
+		let cur_fw = read_str(sprintf('%s/pe%d/firmware', SYS_ROOT, c));
+		if (cur_state == 'running' && cur_fw != FW_OFFLOAD)
+			write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '0');
+
+		write_str(sprintf('%s/pe%d/firmware', SYS_ROOT, c), FW_OFFLOAD);
+		write_str(sprintf('%s/pe%d/mode', SYS_ROOT, c), 'offload');
+		for (let pk, _spec in PARAM_DEFAULTS)
+			write_str(sprintf('%s/pe%d/%s', SYS_ROOT, c, pk), sprintf('%d', cfg.params[pk]));
+		if (!write_str(sprintf('%s/pe%d/feature_mask', SYS_ROOT, c), sprintf('0x%x', m)))
+			return { ok: false, error: sprintf('failed to set feature_mask 0x%x on pe%d', m, c) };
+		if (cur_state != 'running' || cur_fw != FW_OFFLOAD) {
+			if (!write_str(sprintf('%s/pe%d/enable', SYS_ROOT, c), '1'))
+				return { ok: false, error: sprintf('failed to start pe%d', c) };
 		}
 	}
 

@@ -1226,6 +1226,15 @@ static u32 pe_aes_kl(u32 keylen)
 	return 0U;
 }
 
+static void pe_crypto_clear_key_slot(void)
+{
+	u32 i;
+
+	for (i = 0; i < 8U; i++)
+		pe_wr32(PE_CRYPTO_VA + PE_CR_KEY_SLOT0 + i * 4U, 0U);
+	pe_sync();
+}
+
 static int pe_crypto_gcm(u32 sc_va, u32 sc_pa, u32 enc,
 			 volatile const u8 *key, u32 keylen,
 			 const u8 *iv12, const u8 *aad, u32 aad_len,
@@ -1239,6 +1248,7 @@ static int pe_crypto_gcm(u32 sc_va, u32 sc_pa, u32 enc,
 	u32 aad_pad = (16U - (aad_len & 0xfU)) & 0xfU;
 	u32 data_pad = (16U - (pt_len & 0xfU)) & 0xfU;
 	u32 i;
+	int rc;
 
 	for (i = 0; i < 8U; i++) {
 		u32 w = (i * 4U < keylen) ? rd_be32(key + i * 4U) : 0U;
@@ -1283,7 +1293,9 @@ static int pe_crypto_gcm(u32 sc_va, u32 sc_pa, u32 enc,
 		pe_cr_src(0x50000000U | ((data_pad & 0x3fffU) << 14),
 			  sc_pa + PE_CR_OFF_ZERO);
 
-	return pe_crypto_wait_done();
+	rc = pe_crypto_wait_done();
+	pe_crypto_clear_key_slot();
+	return rc;
 }
 
 /* NIST SP 800-38D AES-128-GCM KAT (encrypt + decrypt verify via ATU[7]) */
@@ -1599,8 +1611,15 @@ static int pe_try_ipsec(volatile struct rtl_pe_shm *shm,
 				break;
 			}
 		}
-		if (!sa || inner_len < min_inner || inner_len > 1440U)
-			return 0;
+		if (!sa || inner_len < min_inner || inner_len > 1440U) {
+			/*
+			 * Fail closed when IPsec is enabled: never fall through to
+			 * plaintext Direct-RX or SRv6 forwarding on missing SA or
+			 * oversized packet.
+			 */
+			shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+			return -1;
+		}
 
 		/* Fail closed on unauthenticated non-GCM SAs */
 		if (!(sa->flags & RTL_PE_SA_F_GCM)) {
@@ -1862,6 +1881,11 @@ static int pe_try_srv6(volatile struct rtl_pe_shm *shm,
 				shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
 				return -1;
 			}
+			/* RFC 8754: require SRH Routing Type == 4 and Segments Left == 0 */
+			if (pkt[off + 2U] != 4U || pkt[off + 3U] != 0U) {
+				shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
+				return -1;
+			}
 			srh_len = ((u32)pkt[off + 1U] + 1U) * 8U;
 			nh = pkt[off];
 			off += srh_len;
@@ -1872,7 +1896,9 @@ static int pe_try_srv6(volatile struct rtl_pe_shm *shm,
 		}
 		inner_len = pkt_len - off;
 		if (inner_len < ((nh == 41U) ? 40U : 20U) ||
-		    14U + inner_len + RTL_PE_DMA_HDR_LEN > RTL_PE_SLOT_SIZE) {
+		    14U + inner_len + RTL_PE_DMA_HDR_LEN > RTL_PE_SLOT_SIZE ||
+		    (nh == 4U && (pkt[off] >> 4) != 4U) ||
+		    (nh == 41U && (pkt[off] >> 4) != 6U)) {
 			shm->feat[RTL_PE_FEAT_SRV6_BIT].drops++;
 			return -1;
 		}
@@ -1981,14 +2007,29 @@ static u32 dp_poll_direct_rx(volatile struct rtl_pe_shm *shm,
 				}
 				tx_len = pkt_len;
 
-				if ((feature_mask & RTL_PE_FEAT_IPSEC) && crypto_ok) {
-					res = pe_try_ipsec(shm, ipsec_sas,
-							   sc_va, sc_pa, tmp_va, tmp_pa,
-							   buf_va, dma, pkt_off, pkt_len,
-							   &tx_hdr_va, &tx_hdr_pa,
-							   &tx_len, &tx_ldpid);
-					if (res > 0)
-						fbit = RTL_PE_FEAT_IPSEC_BIT;
+				if (feature_mask & RTL_PE_FEAT_IPSEC) {
+					if (!crypto_ok) {
+						shm->crypto_errs = shm->crypto_errs + 1U;
+						shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+						res = -1;
+					} else {
+						res = pe_try_ipsec(shm, ipsec_sas,
+								   sc_va, sc_pa, tmp_va, tmp_pa,
+								   buf_va, dma, pkt_off, pkt_len,
+								   &tx_hdr_va, &tx_hdr_pa,
+								   &tx_len, &tx_ldpid);
+						if (res > 0) {
+							fbit = RTL_PE_FEAT_IPSEC_BIT;
+						} else if (res == 0) {
+							/*
+							 * Fail closed: while IPsec is enabled on this PE,
+							 * never bypass unmatched frames to plaintext
+							 * Direct-RX or SRv6.
+							 */
+							shm->feat[RTL_PE_FEAT_IPSEC_BIT].drops++;
+							res = -1;
+						}
+					}
 				}
 				if (res == 0 && (feature_mask & RTL_PE_FEAT_SRV6)) {
 					res = pe_try_srv6(shm, srv6_rules,
@@ -2166,6 +2207,7 @@ pe_main(volatile struct rtl_pe_shm *shm)
 	shm->ack_seq = last_cmd_seq;
 	shm->dp_ack_seq = last_dp_seq;
 	shm->stopped_ack = 0;
+	shm->tbl_quiesce_ack = 0;
 	shm->heartbeat = 1;
 	shm->uptime_ms = 0;
 	shm->util_permille = 0;
@@ -2219,6 +2261,10 @@ pe_main(volatile struct rtl_pe_shm *shm)
 				}
 			}
 			dp_reset_queues(shm, free_ring, rx_track, &dp, cpu_port, 1);
+			if (crypto_ok)
+				pe_crypto_clear_key_slot();
+			pe_zero_bytes((volatile u8 *)sc_va, 2048U);
+			pe_zero_bytes((volatile u8 *)tmp_va, 2048U);
 			log_puts(shm, ring, "PE");
 			log_u32(shm, ring, core_id);
 			log_puts(shm, ring, " clean stop ack\n");
@@ -2228,6 +2274,20 @@ pe_main(volatile struct rtl_pe_shm *shm)
 			pe_sync();
 			for (;;)
 				__asm__ volatile("nop");
+		}
+
+		/* 1b. Quiesce SA/SRv6 datapath during host table updates */
+		if (shm->tbl_quiesce_req) {
+			if (crypto_ok)
+				pe_crypto_clear_key_slot();
+			pe_sync();
+			shm->tbl_quiesce_ack = 1U;
+			pe_sync();
+			while (shm->tbl_quiesce_req && !shm->stop_req)
+				pe_idle_pause(40U);
+			shm->tbl_quiesce_ack = 0U;
+			pe_sync();
+			continue;
 		}
 
 		/* 2. Hot-apply live feature_mask, shaper / CoDel, Direct-RX & Crypto handover */
@@ -2271,6 +2331,8 @@ pe_main(volatile struct rtl_pe_shm *shm)
 					crypto_ok = 0U;
 				}
 			} else if (!new_crypto) {
+				if (crypto_ok)
+					pe_crypto_clear_key_slot();
 				crypto_ok = 0U;
 			}
 			crypto_armed = new_crypto;
@@ -2305,6 +2367,9 @@ pe_main(volatile struct rtl_pe_shm *shm)
 		/* 3. Handle DMA VP / L3QM Direct-RX arm / reset notification */
 		if (shm->dp_seq != last_dp_seq) {
 			u32 new_dp = shm->dp_seq;
+
+			if (rx_ready)
+				dp_reset_queues(shm, free_ring, rx_track, &dp, cpu_port, 0);
 
 			vp_id = shm->dma_vp_id;
 			vp_ready = shm->dma_vp_ready;
