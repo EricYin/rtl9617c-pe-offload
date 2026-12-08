@@ -3,7 +3,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=rtl9617c-pe-offload
 PKG_VERSION:=3.1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -76,9 +76,6 @@ define Package/rtl9617c-pe-offload/install
 
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/ucode
 	$(INSTALL_BIN) ./files/usr/share/rpcd/ucode/luci.rtl9617c-pe $(1)/usr/share/rpcd/ucode/luci.rtl9617c-pe
-
-	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
-	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/rtl9617c-pe-offload.json $(1)/usr/share/rpcd/acl.d/rtl9617c-pe-offload.json
 
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
 	$(INSTALL_DATA) ./files/lib/upgrade/keep.d/rtl9617c-pe-offload $(1)/lib/upgrade/keep.d/rtl9617c-pe-offload
