@@ -972,10 +972,60 @@ static inline int rtl_pe_attach_ni_hook(struct device *dev)
 static inline void rtl_pe_detach_ni_hook(void) { }
 #endif
 
+static void rtl_pe_ipsec_on_stop_locked(struct rtl_pe_core *pe, bool clean_stop)
+{
+	struct rtl_pe_ipsec_sa *hw = pe_ipsec_sas(pe);
+	unsigned int i;
+
+	if (hw)
+		dma_rmb();
+
+	for (i = 0; i < RTL_PE_IPSEC_SA_MAX; i++) {
+		struct rtl_pe_ipsec_sa *sa = &pe->ipsec_sas[i];
+
+		if (!(sa->flags & RTL_PE_SA_F_ACTIVE)) {
+			memzero_explicit(sa, sizeof(*sa));
+			continue;
+		}
+
+		if (sa->flags & RTL_PE_SA_F_ENCRYPT) {
+			/*
+			 * Never replay an AES-GCM encrypt SA across a PE stop/restart:
+			 * reusing the same (key, salt) with a reset/stale sequence
+			 * number causes catastrophic GCM nonce reuse.
+			 */
+			dev_warn(pe->ctrl->dev,
+				 "pe%u: invalidated IPsec encrypt SA[%u] (spi=0x%08x) on PE stop to prevent AES-GCM nonce reuse; rekey required\n",
+				 pe->id, i, sa->spi);
+			memzero_explicit(sa, sizeof(*sa));
+		} else if (clean_stop && hw) {
+			/* Preserve monotonic anti-replay window across clean stop/restart */
+			sa->seq = READ_ONCE(hw[i].seq);
+			sa->packets = READ_ONCE(hw[i].packets);
+			sa->replay_hi = READ_ONCE(hw[i].replay_hi);
+			sa->replay_win_lo = READ_ONCE(hw[i].replay_win_lo);
+			sa->replay_win_hi = READ_ONCE(hw[i].replay_win_hi);
+		} else {
+			/* Unclean stop / PE fault: fail closed so anti-replay never rewinds */
+			dev_warn(pe->ctrl->dev,
+				 "pe%u: invalidated IPsec decrypt SA[%u] (spi=0x%08x) after PE fault/unclean stop\n",
+				 pe->id, i, sa->spi);
+			memzero_explicit(sa, sizeof(*sa));
+		}
+	}
+
+	if (hw) {
+		memzero_explicit(hw, sizeof(pe->ipsec_sas));
+		dma_wmb();
+	}
+}
+
 static void rtl_pe_hw_stop_locked(struct rtl_pe_core *pe, bool power_down_clk)
 {
 	struct rtl_pe_shm *shm = pe_shm(pe);
-	u32 ack;
+	bool was_configured = pe->configured;
+	bool clean_stop = false;
+	u32 ack = 0;
 
 	WRITE_ONCE(pe->dp_enabled, false);
 	rtl_pe_update_routes_locked(pe->ctrl);
@@ -985,8 +1035,9 @@ static void rtl_pe_hw_stop_locked(struct rtl_pe_core *pe, bool power_down_clk)
 	if (pe->state == RTL_PE_RUNNING && shm) {
 		shm->stop_req = 1;
 		dma_wmb();
-		read_poll_timeout(READ_ONCE, ack, ack != 0, 100, 50000, false,
-				  shm->stopped_ack);
+		if (read_poll_timeout(READ_ONCE, ack, ack != 0, 100, 50000, false,
+				      shm->stopped_ack) == 0 && ack != 0)
+			clean_stop = true;
 	}
 
 	rtl_pe_dma_vp_disarm_locked(pe);
@@ -999,6 +1050,9 @@ static void rtl_pe_hw_stop_locked(struct rtl_pe_core *pe, bool power_down_clk)
 		udelay(1000);
 		pe->configured = false;
 	}
+
+	if (was_configured)
+		rtl_pe_ipsec_on_stop_locked(pe, clean_stop && pe->state != RTL_PE_FAULT);
 
 	rtl_pe_rx_disarm_locked(pe);
 	rtl_pe_crypto_release_locked(pe);
@@ -2204,6 +2258,19 @@ static ssize_t srv6_rule_store(struct rtl_pe_core *pe, const char *buf, size_t c
 		.store = _name##_store, \
 	}
 
+#define PE_ATTR_RO_PRIV(_name) \
+	static struct pe_core_attr pe_attr_##_name = { \
+		.attr = { .name = __stringify(_name), .mode = 0400 }, \
+		.show = _name##_show, \
+	}
+
+#define PE_ATTR_RW_PRIV(_name) \
+	static struct pe_core_attr pe_attr_##_name = { \
+		.attr = { .name = __stringify(_name), .mode = 0600 }, \
+		.show = _name##_show, \
+		.store = _name##_store, \
+	}
+
 #define PE_ATTR_WO(_name) \
 	static struct pe_core_attr pe_attr_##_name = { \
 		.attr = { .name = __stringify(_name), .mode = 0200 }, \
@@ -2246,10 +2313,10 @@ PE_ATTR_RW(mode);
 PE_ATTR_RW(firmware);
 PE_ATTR_RW(feature_mask);
 PE_ATTR_RO(stats);
-PE_ATTR_RO(log);
+PE_ATTR_RO_PRIV(log);
 PE_ATTR_WO(selftest);
-PE_ATTR_RW(ipsec_sa);
-PE_ATTR_RW(srv6_rule);
+PE_ATTR_RW_PRIV(ipsec_sa);
+PE_ATTR_RW_PRIV(srv6_rule);
 PE_U32_ATTR(fq_rate_kbps, fq_rate_kbps, 0U, 10000000U);
 PE_U32_ATTR(fq_target_us, fq_target_us, 100U, 100000U);
 PE_U32_ATTR(fq_interval_us, fq_interval_us, 1000U, 400000U);
@@ -2516,10 +2583,15 @@ static void rtl_pe_remove(struct platform_device *pdev)
 			ctrl->cores[i].pool = NULL;
 		}
 		if (ctrl->cores[i].mem) {
+			memzero_explicit(pe_ipsec_sas(&ctrl->cores[i]),
+					 sizeof(ctrl->cores[i].ipsec_sas));
+			dma_wmb();
 			dma_free_coherent(ctrl->dev, RTL_PE_MEM_SIZE,
 					  ctrl->cores[i].mem, ctrl->cores[i].dma);
 			ctrl->cores[i].mem = NULL;
 		}
+		memzero_explicit(ctrl->cores[i].ipsec_sas,
+				 sizeof(ctrl->cores[i].ipsec_sas));
 	}
 }
 
