@@ -896,8 +896,9 @@ static int rtl_pe_ni_tx_hook(struct net_device *owner, struct sk_buff *skb,
 	return 0;
 }
 
+static void rtl_pe_hw_stop_locked(struct rtl_pe_core *pe, bool power_down_clk);
 static int rtl_pe_table_quiesce_begin_locked(struct rtl_pe_core *pe);
-static void rtl_pe_table_quiesce_end_locked(struct rtl_pe_core *pe);
+static int rtl_pe_table_quiesce_end_locked(struct rtl_pe_core *pe);
 
 static int rtl_pe_push_dp_reset_locked(struct rtl_pe_core *pe)
 {
@@ -937,13 +938,19 @@ static int rtl_pe_push_dp_reset_locked(struct rtl_pe_core *pe)
 	WRITE_ONCE(shm->dp_seq, seq);
 	dma_wmb();
 
-	rtl_pe_table_quiesce_end_locked(pe);
-	if (pe->state != RTL_PE_RUNNING)
-		return -ETIMEDOUT;
+	qret = rtl_pe_table_quiesce_end_locked(pe);
+	if (qret || pe->state != RTL_PE_RUNNING)
+		return qret ? qret : -ETIMEDOUT;
 
 	if (read_poll_timeout(READ_ONCE, ack, ack == seq, 100, 50000, false,
-			      shm->dp_ack_seq))
-		dev_warn(pe->ctrl->dev, "pe%u dp_seq ack timeout (%u)\n", pe->id, seq);
+			      shm->dp_ack_seq)) {
+		dev_err(pe->ctrl->dev,
+			"pe%u dp_seq ack timeout (%u); halting PE to prevent stale ring DMA\n",
+			pe->id, seq);
+		pe->state = RTL_PE_FAULT;
+		rtl_pe_hw_stop_locked(pe, true);
+		return -ETIMEDOUT;
+	}
 
 	if (pe->dma_vp_ready && pe->mode == RTL_PE_MODE_OFFLOAD)
 		WRITE_ONCE(pe->dp_enabled, true);
@@ -1057,8 +1064,6 @@ static void rtl_pe_enc_sa_record_locked(struct rtl_pe_ctrl *ctrl,
 		ctrl->enc_hist_count++;
 }
 
-static void rtl_pe_hw_stop_locked(struct rtl_pe_core *pe, bool power_down_clk);
-
 static int rtl_pe_table_quiesce_begin_locked(struct rtl_pe_core *pe)
 {
 	struct rtl_pe_shm *shm = pe_shm(pe);
@@ -1084,13 +1089,13 @@ static int rtl_pe_table_quiesce_begin_locked(struct rtl_pe_core *pe)
 	return 0;
 }
 
-static void rtl_pe_table_quiesce_end_locked(struct rtl_pe_core *pe)
+static int rtl_pe_table_quiesce_end_locked(struct rtl_pe_core *pe)
 {
 	struct rtl_pe_shm *shm = pe_shm(pe);
 	u32 ack = 0;
 
 	if (pe->state != RTL_PE_RUNNING || !shm)
-		return;
+		return 0;
 
 	dma_wmb();
 	WRITE_ONCE(shm->tbl_quiesce_req, 0U);
@@ -1102,7 +1107,9 @@ static void rtl_pe_table_quiesce_end_locked(struct rtl_pe_core *pe)
 			pe->id);
 		pe->state = RTL_PE_FAULT;
 		rtl_pe_hw_stop_locked(pe, true);
+		return -ETIMEDOUT;
 	}
+	return 0;
 }
 
 static void rtl_pe_ipsec_on_stop_locked(struct rtl_pe_core *pe, bool clean_stop)
@@ -1789,14 +1796,15 @@ static ssize_t feature_mask_store(struct rtl_pe_core *pe, const char *buf, size_
 			rtl_pe_hw_stop_locked(pe, true);
 		} else {
 			/* Wipe plaintext SA keys & crypto scratch buffers even when PE stays up */
-			if (!rtl_pe_table_quiesce_begin_locked(pe)) {
+			ret = rtl_pe_table_quiesce_begin_locked(pe);
+			if (!ret) {
 				if (pe->mem) {
 					memzero_explicit(pe_ipsec_sas(pe), sizeof(pe->ipsec_sas));
 					memzero_explicit((u8 *)pe->mem + RTL_PE_CRYPTO_SCRATCH_OFF, 2048);
 					memzero_explicit((u8 *)pe->mem + RTL_PE_CRYPTO_TMP_OFF, 2048);
 					dma_wmb();
 				}
-				rtl_pe_table_quiesce_end_locked(pe);
+				ret = rtl_pe_table_quiesce_end_locked(pe);
 			}
 			memzero_explicit(pe->ipsec_sas, sizeof(pe->ipsec_sas));
 			if (pe->crypto_owned)
@@ -2172,9 +2180,9 @@ static ssize_t ipsec_sa_store(struct rtl_pe_core *pe, const char *buf, size_t co
 			dma_wmb();
 		}
 		memzero_explicit(pe->ipsec_sas, sizeof(pe->ipsec_sas));
-		rtl_pe_table_quiesce_end_locked(pe);
+		err = rtl_pe_table_quiesce_end_locked(pe);
 		mutex_unlock(&pe->ctrl->lock);
-		ret = count;
+		ret = err ? err : count;
 		goto out;
 	}
 
@@ -2197,9 +2205,9 @@ static ssize_t ipsec_sa_store(struct rtl_pe_core *pe, const char *buf, size_t co
 			dma_wmb();
 		}
 		memzero_explicit(&pe->ipsec_sas[idx], sizeof(sa));
-		rtl_pe_table_quiesce_end_locked(pe);
+		err = rtl_pe_table_quiesce_end_locked(pe);
 		mutex_unlock(&pe->ctrl->lock);
-		ret = count;
+		ret = err ? err : count;
 		goto out;
 	}
 
@@ -2321,9 +2329,9 @@ static ssize_t ipsec_sa_store(struct rtl_pe_core *pe, const char *buf, size_t co
 		WRITE_ONCE(hw[idx].flags, final_flags);
 		dma_wmb();
 	}
-	rtl_pe_table_quiesce_end_locked(pe);
+	err = rtl_pe_table_quiesce_end_locked(pe);
 	mutex_unlock(&pe->ctrl->lock);
-	ret = count;
+	ret = err ? err : count;
 
 out:
 	memzero_explicit(tmp, sizeof(tmp));
@@ -2414,9 +2422,9 @@ static ssize_t srv6_rule_store(struct rtl_pe_core *pe, const char *buf, size_t c
 			memset(hw, 0, sizeof(pe->srv6_rules));
 			dma_wmb();
 		}
-		rtl_pe_table_quiesce_end_locked(pe);
+		err = rtl_pe_table_quiesce_end_locked(pe);
 		mutex_unlock(&pe->ctrl->lock);
-		return count;
+		return err ? err : count;
 	}
 
 	if (!strcmp(tok[0], "del")) {
@@ -2437,9 +2445,9 @@ static ssize_t srv6_rule_store(struct rtl_pe_core *pe, const char *buf, size_t c
 			memset(&hw[idx], 0, sizeof(r));
 			dma_wmb();
 		}
-		rtl_pe_table_quiesce_end_locked(pe);
+		err = rtl_pe_table_quiesce_end_locked(pe);
 		mutex_unlock(&pe->ctrl->lock);
-		return count;
+		return err ? err : count;
 	}
 
 	/* add <idx> <end|encap|decap> <dst_v6>[/<plen>] <ldpid> [src_v6] [sid0] [sid1] [dmac] [smac] */
@@ -2517,9 +2525,9 @@ static ssize_t srv6_rule_store(struct rtl_pe_core *pe, const char *buf, size_t c
 		WRITE_ONCE(hw[idx].active, 1U);
 		dma_wmb();
 	}
-	rtl_pe_table_quiesce_end_locked(pe);
+	err = rtl_pe_table_quiesce_end_locked(pe);
 	mutex_unlock(&pe->ctrl->lock);
-	return count;
+	return err ? err : count;
 }
 
 #define PE_ATTR_RO(_name) \
