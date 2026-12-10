@@ -2,8 +2,8 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=rtl9617c-pe-offload
-PKG_VERSION:=3.1.0
-PKG_RELEASE:=9
+PKG_VERSION:=3.2.0
+PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk

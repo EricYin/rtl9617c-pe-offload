@@ -73,6 +73,12 @@ return {
 				return pe.write_srv6_rule(req.args.core, req.args.cmd);
 			}
 		},
+		m2u_rule: {
+			args: { core: 0, cmd: '' },
+			call: function(req) {
+				return pe.write_m2u_rule(req.args.core, req.args.cmd);
+			}
+		},
 		get_log: {
 			args: { core: 0 },
 			call: function(req) {

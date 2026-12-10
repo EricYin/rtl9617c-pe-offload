@@ -21,7 +21,7 @@ typedef uint64_t u64;
 #endif
 
 #define RTL_PE_SHM_MAGIC		0x50453936U /* "PE96" */
-#define RTL_PE_ABI_VERSION		3U
+#define RTL_PE_ABI_VERSION		4U
 
 /* Fixed offsets inside the 128 KiB DMA-coherent PE memory block */
 #define RTL_PE_MEM_SIZE			0x20000U    /* 128 KiB */
@@ -43,6 +43,8 @@ typedef uint64_t u64;
 #define RTL_PE_EPP_RING_OFF		0x16000U    /* 8 KiB: 8 VoQs * 1024B L3QM EPP */
 #define RTL_PE_EPP_RING_BYTES		0x02000U
 #define RTL_PE_CRYPTO_TMP_OFF		0x18000U    /* 2 KiB: Crypto/SRv6 non-overlap DMA buf */
+#define RTL_PE_M2U_TBL_OFF		0x18800U    /* 1 KiB: 16 * 64B M2U unicast rule tbl */
+#define RTL_PE_M2U_COPY_OFF		0x19000U    /* 24 KiB: 12 * 2 KiB 1->N fan-out slots */
 
 /* Ring dimensions (strict powers of 2) */
 #define RTL_PE_DMA_ORDER		9U
@@ -66,9 +68,11 @@ typedef uint64_t u64;
 #define RTL_PE_RX_POOL_BYTES		(RTL_PE_RX_POOL_SLOTS * RTL_PE_SLOT_SIZE)
 #define RTL_PE_RX_HEADROOM		32U
 
-/* Hardware IPsec SA & SRv6 rule table capacities */
+/* Hardware IPsec SA, SRv6 & Multicast-to-Unicast (M2U) rule table capacities */
 #define RTL_PE_IPSEC_SA_MAX		16U
 #define RTL_PE_SRV6_RULE_MAX		16U
+#define RTL_PE_M2U_RULE_MAX		16U
+#define RTL_PE_M2U_COPY_SLOTS		12U
 
 /* Non-exclusive wired offload feature bits (coexist inside unified PE image) */
 #define RTL_PE_FEAT_FQ_CODEL_BIT	0
@@ -76,13 +80,15 @@ typedef uint64_t u64;
 #define RTL_PE_FEAT_SRV6_BIT		2
 #define RTL_PE_FEAT_MCAST_BIT		3
 #define RTL_PE_FEAT_DIRECT_RX_BIT	4
-#define RTL_PE_FEAT_MAX			5
+#define RTL_PE_FEAT_M2U_BIT		5
+#define RTL_PE_FEAT_MAX			6
 
 #define RTL_PE_FEAT_FQ_CODEL		(1U << RTL_PE_FEAT_FQ_CODEL_BIT)
 #define RTL_PE_FEAT_IPSEC		(1U << RTL_PE_FEAT_IPSEC_BIT)
 #define RTL_PE_FEAT_SRV6		(1U << RTL_PE_FEAT_SRV6_BIT)
 #define RTL_PE_FEAT_MCAST		(1U << RTL_PE_FEAT_MCAST_BIT)
 #define RTL_PE_FEAT_DIRECT_RX		(1U << RTL_PE_FEAT_DIRECT_RX_BIT)
+#define RTL_PE_FEAT_M2U			(1U << RTL_PE_FEAT_M2U_BIT)
 #define RTL_PE_FEAT_VALID_MASK		((1U << RTL_PE_FEAT_MAX) - 1U)
 
 /* Per-feature status flags */
@@ -114,6 +120,10 @@ typedef uint64_t u64;
 #define RTL_PE_SRV6_ACT_END		1U /* decrement SL, update IPv6 DA from SRH */
 #define RTL_PE_SRV6_ACT_ENCAP		2U /* H.Encaps: push outer IPv6 + SRH */
 #define RTL_PE_SRV6_ACT_DECAP		3U /* End.DX6/DX4: strip outer IPv6 + SRH */
+
+/* Hardware Multicast-to-Unicast (M2U) rule flags */
+#define RTL_PE_M2U_F_STRIP_RTP		(1U << 0) /* Strip 12B RTP v2 header (+CSRC/ext) */
+#define RTL_PE_M2U_F_REWRITE_PORT	(1U << 1) /* Rewrite UDP dport to dst_port */
 
 /* DMA LSO TX descriptor (8 bytes, matches hardware DMA LSO ring layout) */
 struct rtl_pe_dma_desc {
@@ -168,6 +178,25 @@ struct rtl_pe_srv6_rule {
 	u8  outer_dmac[6];	/* +0x58 */
 	u8  outer_smac[6];	/* +0x5E */
 	u8  pad[28];		/* +0x64..+0x7F */
+};
+
+/* Hardware UDP/RTP Multicast-to-Unicast rule entry (64 bytes, naturally aligned) */
+struct rtl_pe_m2u_rule {
+	u32 active;		/* +0x00: 1=enabled */
+	u32 flags;		/* +0x04: RTL_PE_M2U_F_* */
+	u32 group_ip;		/* +0x08: IPv4 multicast group DA (host order) */
+	u32 dst_ip;		/* +0x0C: target unicast IPv4 DA (host order) */
+	u16 group_port;		/* +0x10: UDP multicast dport (host order, 0=any) */
+	u16 dst_port;		/* +0x12: target unicast UDP dport (host order) */
+	u32 out_ldpid;		/* +0x14: egress LDPID (0..63, 0x19=L3FE, 0..3=LAN) */
+	u8  dst_mac[6];		/* +0x18: target unicast DMAC */
+	u8  src_mac[6];		/* +0x1E: router LAN SMAC */
+	u16 vid;		/* +0x24: optional ingress VLAN match (0=any) */
+	u16 out_vid;		/* +0x26: optional egress 802.1Q VID (0=untagged) */
+	u64 packets;		/* +0x28: PE-updated per-rule packet counter */
+	u64 bytes;		/* +0x30: PE-updated per-rule byte counter */
+	u32 drops;		/* +0x38: PE-updated per-rule drop counter */
+	u32 pad;		/* +0x3C */
 };
 
 /* Per-feature live telemetry (48 bytes each, naturally 8-byte aligned) */
@@ -234,7 +263,7 @@ struct rtl_pe_shm {
 	u32 dma_tx_head;	/* +0x98: diagnostic PE DMA TX head */
 	u32 dma_tx_tail;	/* +0x9C: diagnostic PE DMA TX tail */
 
-	/* +0xA0: Per-feature telemetry array (5 * 48 = 240 bytes, +0xA0..+0x18F) */
+	/* +0xA0: Per-feature telemetry array (6 * 48 = 288 bytes, +0xA0..+0x1BF) */
 	struct rtl_pe_feat_stat feat[RTL_PE_FEAT_MAX];
 
 	/* +0x190: Data-plane ring pointers & FQ-CoDel / Mcast / Direct-RX params */

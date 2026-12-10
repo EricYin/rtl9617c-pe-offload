@@ -21,7 +21,7 @@ endif
 ABI_INC      := ../kmod/include/linux/soc/realtek
 
 CFLAGS := --target=mipsel-unknown-none-elf -march=mips1 -mabi=32 \
-          -msoft-float -mno-abicalls -fno-pic -G0 -Os \
+          -msoft-float -mno-abicalls -fno-pic -G0 -Oz \
           -mno-check-zero-division \
           -ffreestanding -fno-builtin -fno-stack-protector \
           -I$(ABI_INC) \

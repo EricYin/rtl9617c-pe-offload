@@ -194,6 +194,7 @@ struct rtl_pe_core {
 	/* Persistent shadow tables synced into coherent PE SHM */
 	struct rtl_pe_ipsec_sa ipsec_sas[RTL_PE_IPSEC_SA_MAX];
 	struct rtl_pe_srv6_rule srv6_rules[RTL_PE_SRV6_RULE_MAX];
+	struct rtl_pe_m2u_rule m2u_rules[RTL_PE_M2U_RULE_MAX];
 };
 
 struct rtl_pe_enc_fp {
@@ -259,6 +260,11 @@ static inline struct rtl_pe_ipsec_sa *pe_ipsec_sas(struct rtl_pe_core *pe)
 static inline struct rtl_pe_srv6_rule *pe_srv6_rules(struct rtl_pe_core *pe)
 {
 	return pe->mem ? (struct rtl_pe_srv6_rule *)((u8 *)pe->mem + RTL_PE_SRV6_TBL_OFF) : NULL;
+}
+
+static inline struct rtl_pe_m2u_rule *pe_m2u_rules(struct rtl_pe_core *pe)
+{
+	return pe->mem ? (struct rtl_pe_m2u_rule *)((u8 *)pe->mem + RTL_PE_M2U_TBL_OFF) : NULL;
 }
 
 static inline u32 *pe_rx_track(struct rtl_pe_core *pe)
@@ -1341,6 +1347,7 @@ static int rtl_pe_start_locked(struct rtl_pe_core *pe)
 	release_firmware(fw);
 	memcpy(pe_ipsec_sas(pe), pe->ipsec_sas, sizeof(pe->ipsec_sas));
 	memcpy(pe_srv6_rules(pe), pe->srv6_rules, sizeof(pe->srv6_rules));
+	memcpy(pe_m2u_rules(pe), pe->m2u_rules, sizeof(pe->m2u_rules));
 
 	/*
 	 * Patch the 4 mailbox immediate instructions (lui/ori $a0 at 0x00/0x04
@@ -2530,6 +2537,192 @@ static ssize_t srv6_rule_store(struct rtl_pe_core *pe, const char *buf, size_t c
 	return err ? err : count;
 }
 
+static ssize_t m2u_rule_show(struct rtl_pe_core *pe, char *buf)
+{
+	struct rtl_pe_m2u_rule *hw;
+	unsigned int i;
+	int len = 0;
+
+	mutex_lock(&pe->ctrl->lock);
+	hw = pe_m2u_rules(pe);
+	for (i = 0; i < RTL_PE_M2U_RULE_MAX; i++) {
+		struct rtl_pe_m2u_rule *r = &pe->m2u_rules[i];
+		__be32 gip, dip;
+		u64 pkts, bytes;
+		u32 drops;
+
+		if (!r->active)
+			continue;
+		if (hw && pe->state == RTL_PE_RUNNING) {
+			dma_rmb();
+			pkts = READ_ONCE(hw[i].packets);
+			bytes = READ_ONCE(hw[i].bytes);
+			drops = READ_ONCE(hw[i].drops);
+		} else {
+			pkts = r->packets;
+			bytes = r->bytes;
+			drops = r->drops;
+		}
+		gip = htonl(r->group_ip);
+		dip = htonl(r->dst_ip);
+		len += sysfs_emit_at(buf, len,
+				     "rule[%u] group=%pI4:%u dst=%pI4:%u dmac=%pM smac=%pM ldpid=%u strip_rtp=%u vid=%u out_vid=%u pkts=%llu bytes=%llu drops=%u\n",
+				     i, &gip, r->group_port, &dip, r->dst_port,
+				     r->dst_mac, r->src_mac, r->out_ldpid,
+				     (r->flags & RTL_PE_M2U_F_STRIP_RTP) ? 1U : 0U,
+				     r->vid, r->out_vid, pkts, bytes, drops);
+	}
+	mutex_unlock(&pe->ctrl->lock);
+	return len;
+}
+
+static ssize_t m2u_rule_store(struct rtl_pe_core *pe, const char *buf, size_t count)
+{
+	char tmp[384];
+	char *tok[12];
+	const char *end;
+	u8 graw[4], draw[4];
+	struct rtl_pe_m2u_rule r;
+	struct rtl_pe_m2u_rule *hw;
+	size_t len;
+	u32 idx, gport, dport, ldpid, strip = 0U, vid = 0U, out_vid = 0U;
+	int n, err;
+
+	if (count >= sizeof(tmp))
+		return -EINVAL;
+	len = count;
+	memcpy(tmp, buf, len);
+	tmp[len] = '\0';
+	n = rtl_pe_split_tokens(tmp, tok, ARRAY_SIZE(tok));
+	if (n < 1)
+		return -EINVAL;
+
+	if (!strcmp(tok[0], "flush")) {
+		if (n != 1)
+			return -EINVAL;
+		mutex_lock(&pe->ctrl->lock);
+		err = rtl_pe_table_quiesce_begin_locked(pe);
+		if (err) {
+			mutex_unlock(&pe->ctrl->lock);
+			return err;
+		}
+		memset(pe->m2u_rules, 0, sizeof(pe->m2u_rules));
+		hw = (pe->state == RTL_PE_RUNNING) ? pe_m2u_rules(pe) : NULL;
+		if (hw) {
+			unsigned int i;
+
+			for (i = 0; i < RTL_PE_M2U_RULE_MAX; i++)
+				WRITE_ONCE(hw[i].active, 0U);
+			dma_wmb();
+			memset(hw, 0, sizeof(pe->m2u_rules));
+			dma_wmb();
+		}
+		err = rtl_pe_table_quiesce_end_locked(pe);
+		mutex_unlock(&pe->ctrl->lock);
+		return err ? err : count;
+	}
+
+	if (!strcmp(tok[0], "del")) {
+		if (n != 2 || kstrtou32(tok[1], 0, &idx) ||
+		    idx >= RTL_PE_M2U_RULE_MAX)
+			return -EINVAL;
+		mutex_lock(&pe->ctrl->lock);
+		err = rtl_pe_table_quiesce_begin_locked(pe);
+		if (err) {
+			mutex_unlock(&pe->ctrl->lock);
+			return err;
+		}
+		memset(&pe->m2u_rules[idx], 0, sizeof(r));
+		hw = (pe->state == RTL_PE_RUNNING) ? pe_m2u_rules(pe) : NULL;
+		if (hw) {
+			WRITE_ONCE(hw[idx].active, 0U);
+			dma_wmb();
+			memset(&hw[idx], 0, sizeof(r));
+			dma_wmb();
+		}
+		err = rtl_pe_table_quiesce_end_locked(pe);
+		mutex_unlock(&pe->ctrl->lock);
+		return err ? err : count;
+	}
+
+	/* add <idx> <group_ip> <group_port> <dst_ip> <dst_port> <dmac> <smac> <ldpid> [strip_rtp] [vid] [out_vid] */
+	if (strcmp(tok[0], "add") || n < 9 || n > 12)
+		return -EINVAL;
+	if (kstrtou32(tok[1], 0, &idx) || idx >= RTL_PE_M2U_RULE_MAX)
+		return -EINVAL;
+	if (!in4_pton(tok[2], -1, graw, -1, &end) || !end || *end != '\0')
+		return -EINVAL;
+	if (kstrtou32(tok[3], 0, &gport) || gport > 65535U)
+		return -EINVAL;
+	if (!in4_pton(tok[4], -1, draw, -1, &end) || !end || *end != '\0')
+		return -EINVAL;
+	if (kstrtou32(tok[5], 0, &dport) || dport > 65535U)
+		return -EINVAL;
+
+	memset(&r, 0, sizeof(r));
+	r.active = 1U;
+	r.group_ip = ((u32)graw[0] << 24) | ((u32)graw[1] << 16) |
+		     ((u32)graw[2] << 8) | graw[3];
+	r.dst_ip = ((u32)draw[0] << 24) | ((u32)draw[1] << 16) |
+		   ((u32)draw[2] << 8) | draw[3];
+	/* Require IPv4 multicast 224.0.0.0/4 for group_ip and valid unicast for dst_ip */
+	if ((r.group_ip & 0xf0000000U) != 0xe0000000U)
+		return -EINVAL;
+	if (r.dst_ip == 0U || r.dst_ip == 0xffffffffU ||
+	    (r.dst_ip & 0xf0000000U) == 0xe0000000U)
+		return -EINVAL;
+	r.group_port = (u16)gport;
+	r.dst_port = (u16)(dport ? dport : gport);
+	if (dport && dport != gport)
+		r.flags |= RTL_PE_M2U_F_REWRITE_PORT;
+
+	if (!mac_pton(tok[6], r.dst_mac) || is_zero_ether_addr(r.dst_mac))
+		return -EINVAL;
+	if (!mac_pton(tok[7], r.src_mac) || is_zero_ether_addr(r.src_mac))
+		return -EINVAL;
+	if (kstrtou32(tok[8], 0, &ldpid) || ldpid > 63U)
+		return -EINVAL;
+	r.out_ldpid = ldpid;
+
+	if (n >= 10) {
+		if (kstrtou32(tok[9], 0, &strip) || strip > 1U)
+			return -EINVAL;
+		if (strip)
+			r.flags |= RTL_PE_M2U_F_STRIP_RTP;
+	}
+	if (n >= 11) {
+		if (kstrtou32(tok[10], 0, &vid) || vid > 4094U)
+			return -EINVAL;
+		r.vid = (u16)vid;
+	}
+	if (n >= 12) {
+		if (kstrtou32(tok[11], 0, &out_vid) || out_vid > 4094U)
+			return -EINVAL;
+		r.out_vid = (u16)out_vid;
+	}
+
+	mutex_lock(&pe->ctrl->lock);
+	err = rtl_pe_table_quiesce_begin_locked(pe);
+	if (err) {
+		mutex_unlock(&pe->ctrl->lock);
+		return err;
+	}
+	pe->m2u_rules[idx] = r;
+	hw = (pe->state == RTL_PE_RUNNING) ? pe_m2u_rules(pe) : NULL;
+	if (hw) {
+		r.active = 0U;
+		WRITE_ONCE(hw[idx].active, 0U);
+		dma_wmb();
+		memcpy(&hw[idx], &r, sizeof(r));
+		dma_wmb();
+		WRITE_ONCE(hw[idx].active, 1U);
+		dma_wmb();
+	}
+	err = rtl_pe_table_quiesce_end_locked(pe);
+	mutex_unlock(&pe->ctrl->lock);
+	return err ? err : count;
+}
+
 #define PE_ATTR_RO(_name) \
 	static struct pe_core_attr pe_attr_##_name = { \
 		.attr = { .name = __stringify(_name), .mode = 0444 }, \
@@ -2602,6 +2795,7 @@ PE_ATTR_RO_PRIV(log);
 PE_ATTR_WO(selftest);
 PE_ATTR_RW_PRIV(ipsec_sa);
 PE_ATTR_RW_PRIV(srv6_rule);
+PE_ATTR_RW_PRIV(m2u_rule);
 PE_U32_ATTR(fq_rate_kbps, fq_rate_kbps, 0U, 10000000U);
 PE_U32_ATTR(fq_target_us, fq_target_us, 100U, 100000U);
 PE_U32_ATTR(fq_interval_us, fq_interval_us, 1000U, 400000U);
@@ -2622,6 +2816,7 @@ static struct attribute *pe_core_attrs[] = {
 	&pe_attr_selftest.attr,
 	&pe_attr_ipsec_sa.attr,
 	&pe_attr_srv6_rule.attr,
+	&pe_attr_m2u_rule.attr,
 	&pe_attr_fq_rate_kbps.attr,
 	&pe_attr_fq_target_us.attr,
 	&pe_attr_fq_interval_us.attr,

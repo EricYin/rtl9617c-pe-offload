@@ -16,7 +16,8 @@ const WFO_END_MARK = '# END rtl9617c-pe wfo-mode';
 const LUCI_MENU_FILES = [
 	'/usr/share/luci/menu.d/luci-app-rtl9617c-qos-v2.json',
 	'/usr/share/luci/menu.d/luci-app-rtl9617c-qos.json',
-	'/usr/share/luci/menu.d/luci-app-rtl9617c-pe.json'
+	'/usr/share/luci/menu.d/luci-app-rtl9617c-pe.json',
+	'/usr/share/luci/menu.d/luci-app-rtl9617c-iptv-v2.json'
 ];
 
 export const FEATURES = [
@@ -79,6 +80,18 @@ export const FEATURES = [
 		default_pe: 0,
 		hw_capable: true,
 		note: 'LDPID 0x14 (PE0) / 0x15 (PE1) with dedicated 1 MiB non-ACE EQ3/13 & EQ14/15 pools; re-injects to L3FE (0x19) or configured egress LDPID'
+	},
+	{
+		id: 'm2u',
+		bit: 5,
+		name: 'Hardware 0-CPU Multicast-to-Unicast (IPTV M2U)',
+		desc: 'Zero-ARM-CPU 1-to-N UDP/RTP multicast-to-unicast conversion (L2/IPv4/UDP rewrite, RFC 1624 checksum, optional 12B RTP strip) via L3FE CLS -> L3QM Direct-RX -> PE -> DMA LSO',
+		module_title: 'IPTV v2 (PE 0-CPU M2U)',
+		module_url: 'admin/onu/iptv_v2/m2u',
+		module_urls: [ 'admin/onu/iptv_v2/m2u', 'admin/network/rtl9617c_pe' ],
+		default_pe: 1,
+		hw_capable: true,
+		note: 'Bound to L3QM EPP_FIFO 4/5 Direct-RX and DMA LSO VP TX; up to 16 hardware M2U rules with 12 coherent fan-out slots'
 	}
 ];
 
@@ -1033,10 +1046,11 @@ export function run_selftest(core_id, iter, mode) {
 export function get_rules(core_id) {
 	let c = int(core_id);
 	if (c != 0 && c != 1)
-		return { ok: false, error: 'invalid core', ipsec_sas: [], srv6_rules: [] };
+		return { ok: false, error: 'invalid core', ipsec_sas: [], srv6_rules: [], m2u_rules: [] };
 	let sa_raw = fs.readfile(sprintf('%s/pe%d/ipsec_sa', SYS_ROOT, c)) || '';
 	let s6_raw = fs.readfile(sprintf('%s/pe%d/srv6_rule', SYS_ROOT, c)) || '';
-	let sas = [], s6s = [];
+	let m2u_raw = fs.readfile(sprintf('%s/pe%d/m2u_rule', SYS_ROOT, c)) || '';
+	let sas = [], s6s = [], m2us = [];
 	for (let line in split(sa_raw, '\n')) {
 		let s = trim(line);
 		if (s != '')
@@ -1047,7 +1061,12 @@ export function get_rules(core_id) {
 		if (s != '')
 			push(s6s, s);
 	}
-	return { ok: true, core: c, ipsec_sas: sas, srv6_rules: s6s };
+	for (let line in split(m2u_raw, '\n')) {
+		let s = trim(line);
+		if (s != '')
+			push(m2us, s);
+	}
+	return { ok: true, core: c, ipsec_sas: sas, srv6_rules: s6s, m2u_rules: m2us };
 }
 
 function is_valid_ipv4(ip) {
@@ -1190,6 +1209,68 @@ export function write_srv6_rule(core_id, cmd) {
 	let path = sprintf('%s/pe%d/srv6_rule', SYS_ROOT, c);
 	if (!write_str(path, norm))
 		return { ok: false, error: 'failed to program PE SRv6 rule (check syntax and driver version)' };
+	return { ok: true, core: c };
+}
+
+function is_valid_port_tok(tok) {
+	if (!match(tok, /^[0-9]{1,5}$/))
+		return false;
+	let p = int(tok);
+	return p >= 0 && p <= 65535;
+}
+
+function is_valid_vid_tok(tok) {
+	if (!match(tok, /^[0-9]{1,4}$/))
+		return false;
+	let v = int(tok);
+	return v >= 0 && v <= 4094;
+}
+
+export function write_m2u_rule(core_id, cmd) {
+	let wifi = detect_wireless();
+	if (wifi.wfo_kernel_managed)
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+
+	let c = int(core_id);
+	let s = trim('' + (cmd || ''));
+	if ((c != 0 && c != 1) || s == '' || length(s) > 300 || !match(s, /^[0-9a-zA-Z.:_ -]+$/))
+		return { ok: false, error: 'invalid m2u_rule command' };
+
+	let tok = split(s, /[ \t]+/);
+	let op = tok[0];
+	if (op == 'flush') {
+		if (length(tok) != 1)
+			return { ok: false, error: 'flush takes no arguments' };
+	} else if (op == 'del') {
+		if (length(tok) != 2 || !is_valid_idx(tok[1]))
+			return { ok: false, error: 'syntax: del <0..15>' };
+	} else if (op == 'add') {
+		if (length(tok) < 9 || length(tok) > 12)
+			return { ok: false, error: 'syntax: add <idx> <group_ip> <group_port> <dst_ip> <dst_port> <dmac> <smac> <ldpid> [strip_rtp] [vid] [out_vid]' };
+		if (!is_valid_idx(tok[1]))
+			return { ok: false, error: 'invalid M2U rule index (0..15)' };
+		if (!is_valid_ipv4(tok[2]) || !is_valid_ipv4(tok[4]))
+			return { ok: false, error: 'invalid IPv4 address' };
+		if (!is_valid_port_tok(tok[3]) || !is_valid_port_tok(tok[5]))
+			return { ok: false, error: 'invalid UDP port (0..65535)' };
+		if (!is_valid_mac_tok(tok[6]) || !is_valid_mac_tok(tok[7]))
+			return { ok: false, error: 'invalid Ethernet MAC address' };
+		if (!is_valid_ldpid(tok[8]))
+			return { ok: false, error: 'invalid egress LDPID (0..63)' };
+		if (length(tok) >= 10 && tok[9] != '0' && tok[9] != '1')
+			return { ok: false, error: 'strip_rtp must be 0 or 1' };
+		if (length(tok) >= 11 && !is_valid_vid_tok(tok[10]))
+			return { ok: false, error: 'invalid ingress VLAN ID (0..4094)' };
+		if (length(tok) >= 12 && !is_valid_vid_tok(tok[11]))
+			return { ok: false, error: 'invalid egress VLAN ID (0..4094)' };
+	} else {
+		return { ok: false, error: 'command must start with add, del, or flush' };
+	}
+
+	let norm = join(' ', tok);
+	let path = sprintf('%s/pe%d/m2u_rule', SYS_ROOT, c);
+	if (!write_str(path, norm))
+		return { ok: false, error: 'failed to program PE M2U rule (check syntax and driver version)' };
 	return { ok: true, core: c };
 }
 

@@ -12,7 +12,7 @@
 
 #include "rtl9617c-pe-abi.h"
 
-#define PE_FW_VERSION		0x00030000U	/* v3.0.0 */
+#define PE_FW_VERSION		0x00040000U	/* v4.0.0 (+0-CPU M2U) */
 #define PE_LOG_MASK		(RTL_PE_LOG_SIZE - 1U)
 
 /*
@@ -81,6 +81,7 @@
 #define PE_FQ_FLOWS		64U
 #define PE_FQ_FLOW_MASK		(PE_FQ_FLOWS - 1U)
 #define PE_SLOT_NONE		0xffffU
+#define PE_M2U_SLOT_BASE	0x8000U
 #define PE_FLOW_NONE		0xffU
 
 #define PE_FLOW_IN_NONE		0U
@@ -148,8 +149,10 @@ struct pe_dp_state {
 	u32 mcast_tb_ns;
 	u8  mcast_tb_valid;
 
-	/* L3QM Direct-RX per-VoQ read pointers (16 bytes) */
+	/* L3QM Direct-RX per-VoQ read pointers (16 bytes) + M2U copy-slot state */
 	u16 rx_rd[PE_QM_VOQS];
+	u32 m2u_copy_busy;
+	u32 m2u_copy_next;
 };
 
 static inline u16 rd_be16(volatile const u8 *p)
@@ -427,7 +430,14 @@ static inline u32 dp_reclaim_one(volatile struct rtl_pe_shm *shm,
 
 	if (slot_id != PE_SLOT_NONE) {
 		dp->dma_slot[dp->dma_tail] = PE_SLOT_NONE;
-		dp_return_slot(shm, free_ring, dp, slot_id);
+		if (slot_id >= PE_M2U_SLOT_BASE) {
+			u32 c = (u32)(slot_id - PE_M2U_SLOT_BASE);
+
+			if (c < RTL_PE_M2U_COPY_SLOTS)
+				dp->m2u_copy_busy &= ~(1U << c);
+		} else {
+			dp_return_slot(shm, free_ring, dp, slot_id);
+		}
 		got = 1U;
 	}
 	if (rx_cmd) {
@@ -503,12 +513,13 @@ static int dp_submit_dma(volatile struct rtl_pe_shm *shm,
 	return 0;
 }
 
-static int dp_submit_direct_dma(volatile struct rtl_pe_shm *shm,
-				volatile struct rtl_pe_dma_desc *dma_desc,
-				volatile u32 *rx_track,
-				struct pe_dp_state *dp, u32 vp_va,
-				u32 hdr_va, u32 hdr_pa, u32 wire_len,
-				u32 out_ldpid, u32 lspid, u32 pa_eq)
+static int dp_submit_direct_dma_slot(volatile struct rtl_pe_shm *shm,
+				     volatile struct rtl_pe_dma_desc *dma_desc,
+				     volatile u32 *rx_track,
+				     struct pe_dp_state *dp, u32 vp_va,
+				     u32 hdr_va, u32 hdr_pa, u32 wire_len,
+				     u32 out_ldpid, u32 lspid, u32 pa_eq,
+				     u16 track_slot)
 {
 	u32 idx = dp->dma_head;
 	u32 next_head, hdr_hi;
@@ -534,7 +545,7 @@ static int dp_submit_direct_dma(volatile struct rtl_pe_shm *shm,
 
 	dma_desc[idx].addr = hdr_pa;
 	dma_desc[idx].ctrl = 0x61000002U | (((wire_len + RTL_PE_DMA_HDR_LEN) & 0xffffU) << 8);
-	dp->dma_slot[idx] = PE_SLOT_NONE;
+	dp->dma_slot[idx] = track_slot;
 	rx_track[idx] = pa_eq;
 
 	next_head = (idx + 1U) & RTL_PE_DMA_MASK;
@@ -544,6 +555,18 @@ static int dp_submit_direct_dma(volatile struct rtl_pe_shm *shm,
 	pe_wr32(vp_va + PE_DMA_VP_MISC_IRQ_OFF, PE_DMA_VP_MISC_IRQ_TX);
 	shm->dma_tx_head = next_head;
 	return 0;
+}
+
+static inline int dp_submit_direct_dma(volatile struct rtl_pe_shm *shm,
+				       volatile struct rtl_pe_dma_desc *dma_desc,
+				       volatile u32 *rx_track,
+				       struct pe_dp_state *dp, u32 vp_va,
+				       u32 hdr_va, u32 hdr_pa, u32 wire_len,
+				       u32 out_ldpid, u32 lspid, u32 pa_eq)
+{
+	return dp_submit_direct_dma_slot(shm, dma_desc, rx_track, dp, vp_va,
+					 hdr_va, hdr_pa, wire_len, out_ldpid,
+					 lspid, pa_eq, PE_SLOT_NONE);
 }
 
 static void fq_list_push(struct pe_dp_state *dp, u8 f, u8 target_list)
@@ -756,7 +779,8 @@ static void dp_reset_queues(volatile struct rtl_pe_shm *shm,
 
 		if (s != PE_SLOT_NONE) {
 			dp->dma_slot[i] = PE_SLOT_NONE;
-			dp_return_slot(shm, free_ring, dp, s);
+			if (s < PE_M2U_SLOT_BASE)
+				dp_return_slot(shm, free_ring, dp, s);
 		}
 		if (rc) {
 			rx_track[i] = 0U;
@@ -768,6 +792,8 @@ static void dp_reset_queues(volatile struct rtl_pe_shm *shm,
 	dp->dma_tail = 0;
 	dp->fq_tb_valid = 0;
 	dp->mcast_tb_valid = 0;
+	dp->m2u_copy_busy = 0;
+	dp->m2u_copy_next = 0;
 
 	if (drop_queued) {
 		for (i = 0; i < PE_FQ_FLOWS; i++) {
@@ -838,6 +864,8 @@ static void dp_init(struct pe_dp_state *dp)
 	dp->mcast_tb_valid = 0;
 	for (i = 0; i < PE_QM_VOQS; i++)
 		dp->rx_rd[i] = 0;
+	dp->m2u_copy_busy = 0;
+	dp->m2u_copy_next = 0;
 }
 
 static u32 dp_drain_tx_ring(volatile struct rtl_pe_shm *shm,
@@ -1930,16 +1958,234 @@ static int pe_try_srv6(volatile struct rtl_pe_shm *shm,
 	return 0;
 }
 
+/* ===================== Hardware 0-CPU Multicast-to-Unicast (M2U) ===================== */
+
+static int m2u_alloc_copy_slot(struct pe_dp_state *dp)
+{
+	u32 i, c = dp->m2u_copy_next;
+
+	for (i = 0; i < RTL_PE_M2U_COPY_SLOTS; i++) {
+		if (!(dp->m2u_copy_busy & (1U << c))) {
+			dp->m2u_copy_busy |= (1U << c);
+			dp->m2u_copy_next = (c + 1U >= RTL_PE_M2U_COPY_SLOTS) ? 0U : (c + 1U);
+			return (int)c;
+		}
+		if (++c >= RTL_PE_M2U_COPY_SLOTS)
+			c = 0U;
+	}
+	return -1;
+}
+
+static int pe_try_m2u(volatile struct rtl_pe_shm *shm,
+		      volatile struct rtl_pe_dma_desc *dma_desc,
+		      volatile u32 *free_ring,
+		      volatile u32 *rx_track,
+		      volatile struct rtl_pe_m2u_rule *rules,
+		      struct pe_dp_state *dp, u32 vp_va,
+		      u32 cpu_port, u32 lspid,
+		      u32 m2u_copy_va, u32 m2u_copy_pa,
+		      u32 buf_va, u32 buf_pa, u32 pkt_off, u32 pkt_len,
+		      u32 pa_eq, u32 *feat_hit)
+{
+	volatile u8 *pkt = (volatile u8 *)(buf_va + pkt_off);
+	u32 l2_len = 14U;
+	u16 etype, in_vid = 0U;
+	u32 ihl, ip_tot, udp_len, pay_len, pkt_dip;
+	u16 pkt_dport, old_ucsum;
+	u8 hits[RTL_PE_M2U_RULE_MAX];
+	u32 nhits = 0U, i, k;
+	volatile u8 *ip, *udp;
+	int eq_handed_off = 0;
+
+	if (pkt_len < 42U)
+		return 0;
+	etype = rd_be16(pkt + 12U);
+	if (etype == PE_ETH_P_8021Q) {
+		if (pkt_len < 46U)
+			return 0;
+		in_vid = rd_be16(pkt + 14U) & 0x0fffU;
+		etype = rd_be16(pkt + 16U);
+		l2_len = 18U;
+	}
+	if (etype != PE_ETH_P_IP)
+		return 0;
+
+	ip = pkt + l2_len;
+	if ((ip[0] >> 4) != 4U || ip[9] != 17U)
+		return 0;
+	ihl = (u32)(ip[0] & 0x0fU) * 4U;
+	ip_tot = rd_be16(ip + 2U);
+	if (ihl < 20U || ip_tot < ihl + 8U || l2_len + ip_tot > pkt_len)
+		return 0;
+	udp = ip + ihl;
+	udp_len = rd_be16(udp + 4U);
+	if (udp_len < 8U || ihl + udp_len > ip_tot)
+		return 0;
+
+	pkt_dip = rd_be32(ip + 16U);
+	pkt_dport = rd_be16(udp + 2U);
+	for (i = 0; i < RTL_PE_M2U_RULE_MAX; i++) {
+		if (!rules[i].active)
+			continue;
+		if (rules[i].group_ip != pkt_dip)
+			continue;
+		if (rules[i].group_port && rules[i].group_port != pkt_dport)
+			continue;
+		if (rules[i].vid && rules[i].vid != in_vid)
+			continue;
+		hits[nhits++] = (u8)i;
+	}
+	if (!nhits)
+		return 0;
+
+	/* RFC 1812 TTL check */
+	if (ip[8] <= 1U) {
+		shm->feat[RTL_PE_FEAT_M2U_BIT].drops++;
+		return -1;
+	}
+
+	pay_len = udp_len - 8U;
+	old_ucsum = rd_be16(udp + 6U);
+
+	for (k = 0; k < nhits; k++) {
+		volatile struct rtl_pe_m2u_rule *r = &rules[hits[k]];
+		int is_last = (k + 1U == nhits);
+		int cslot = -1;
+		u32 hdr_va, hdr_pa, out_l2, strip = 0U, new_ip_tot, new_udp_len, out_wire;
+		u16 new_dport, new_ucsum;
+		volatile u8 *out, *out_ip, *out_udp;
+		u16 track_slot = PE_SLOT_NONE;
+
+		if (r->flags & RTL_PE_M2U_F_STRIP_RTP) {
+			volatile u8 *pay = udp + 8U;
+
+			if (pay_len >= 12U && (pay[0] >> 6) == 2U) {
+				u32 rtp_h = 12U + ((u32)(pay[0] & 0x0fU) * 4U);
+
+				if ((pay[0] & 0x10U) && pay_len >= rtp_h + 4U)
+					rtp_h += 4U + ((u32)rd_be16(pay + rtp_h + 2U) * 4U);
+				if (rtp_h < pay_len)
+					strip = rtp_h;
+			}
+		}
+
+		out_l2 = r->out_vid ? 18U : 14U;
+		new_ip_tot = ip_tot - strip;
+		new_udp_len = udp_len - strip;
+		out_wire = out_l2 + new_ip_tot;
+		if (out_wire + RTL_PE_DMA_HDR_LEN > RTL_PE_SLOT_SIZE) {
+			r->drops = r->drops + 1U;
+			shm->feat[RTL_PE_FEAT_M2U_BIT].drops++;
+			continue;
+		}
+
+		if (is_last) {
+			/*
+			 * Safe in-place forward copy: buf_va + 16 + out_l2 (<=34)
+			 * is strictly before pkt (buf_va + 40 or 48).
+			 */
+			hdr_va = buf_va;
+			hdr_pa = buf_pa;
+		} else {
+			cslot = m2u_alloc_copy_slot(dp);
+			if (cslot < 0) {
+				dp_reclaim_dma(shm, free_ring, rx_track, dp, vp_va, cpu_port);
+				cslot = m2u_alloc_copy_slot(dp);
+			}
+			if (cslot < 0) {
+				r->drops = r->drops + 1U;
+				shm->feat[RTL_PE_FEAT_M2U_BIT].drops++;
+				continue;
+			}
+			hdr_va = m2u_copy_va + ((u32)cslot * RTL_PE_SLOT_SIZE);
+			hdr_pa = m2u_copy_pa + ((u32)cslot * RTL_PE_SLOT_SIZE);
+			track_slot = (u16)(PE_M2U_SLOT_BASE + (u32)cslot);
+		}
+
+		out = (volatile u8 *)(hdr_va + RTL_PE_DMA_HDR_LEN);
+		pe_copy_bytes(out, r->dst_mac, 6U);
+		pe_copy_bytes(out + 6U, r->src_mac, 6U);
+		if (r->out_vid) {
+			wr_be16(out + 12U, PE_ETH_P_8021Q);
+			wr_be16(out + 14U, r->out_vid & 0x0fffU);
+			wr_be16(out + 16U, PE_ETH_P_IP);
+		} else {
+			wr_be16(out + 12U, PE_ETH_P_IP);
+		}
+
+		out_ip = out + out_l2;
+		pe_copy_bytes(out_ip, ip, ihl);
+		wr_be16(out_ip + 2U, (u16)new_ip_tot);
+		out_ip[8] = (u8)(ip[8] - 1U);
+		wr_be32(out_ip + 16U, r->dst_ip);
+		wr_be16(out_ip + 10U, 0U);
+		wr_be16(out_ip + 10U, pe_ip4_csum(out_ip, ihl));
+
+		out_udp = out_ip + ihl;
+		new_dport = ((r->flags & RTL_PE_M2U_F_REWRITE_PORT) && r->dst_port) ?
+			    r->dst_port : pkt_dport;
+		out_udp[0] = udp[0];
+		out_udp[1] = udp[1];
+		wr_be16(out_udp + 2U, new_dport);
+		wr_be16(out_udp + 4U, (u16)new_udp_len);
+		if (strip || !old_ucsum) {
+			new_ucsum = 0U; /* RFC 768 valid IPv4 UDP no-checksum */
+		} else {
+			u32 s = (~(u32)old_ucsum) & 0xffffU;
+
+			s += (~(pkt_dip >> 16) & 0xffffU) + (r->dst_ip >> 16);
+			s += (~(pkt_dip & 0xffffU) & 0xffffU) + (r->dst_ip & 0xffffU);
+			if (new_dport != pkt_dport)
+				s += (~(u32)pkt_dport & 0xffffU) + (u32)new_dport;
+			while (s >> 16)
+				s = (s & 0xffffU) + (s >> 16);
+			new_ucsum = (u16)(~s & 0xffffU);
+			if (!new_ucsum)
+				new_ucsum = 0xffffU;
+		}
+		wr_be16(out_udp + 6U, new_ucsum);
+		pe_copy_bytes(out_udp + 8U, udp + 8U + strip, pay_len - strip);
+
+		if (dp_submit_direct_dma_slot(shm, dma_desc, rx_track, dp, vp_va,
+					      hdr_va, hdr_pa, out_wire,
+					      r->out_ldpid & 0x3fU, lspid,
+					      is_last ? pa_eq : 0U,
+					      track_slot) < 0) {
+			if (cslot >= 0)
+				dp->m2u_copy_busy &= ~(1U << (u32)cslot);
+			r->drops = r->drops + 1U;
+			shm->feat[RTL_PE_FEAT_M2U_BIT].drops++;
+		} else {
+			if (is_last)
+				eq_handed_off = 1;
+			r->packets = r->packets + 1U;
+			r->bytes = r->bytes + out_wire;
+			shm->feat[RTL_PE_FEAT_M2U_BIT].packets++;
+			shm->feat[RTL_PE_FEAT_M2U_BIT].bytes += out_wire;
+			*feat_hit |= RTL_PE_FEAT_M2U;
+		}
+	}
+
+	if (!eq_handed_off) {
+		pe_qm_push(cpu_port, pa_eq);
+		shm->direct_rx_recycled = shm->direct_rx_recycled + 1U;
+	}
+	return 2; /* M2U handled TX + EQ lifecycle completely */
+}
+
 /* ===================== Direct L3QM EPP_FIFO 4/5 RX Engine ===================== */
 
 static u32 dp_poll_direct_rx(volatile struct rtl_pe_shm *shm,
 			     volatile struct rtl_pe_dma_desc *dma_desc,
+			     volatile u32 *free_ring,
 			     volatile u32 *rx_track,
 			     volatile struct rtl_pe_ipsec_sa *ipsec_sas,
 			     volatile struct rtl_pe_srv6_rule *srv6_rules,
+			     volatile struct rtl_pe_m2u_rule *m2u_rules,
 			     struct pe_dp_state *dp, u32 vp_va,
 			     u32 core_id, u32 rx_pool_dma, u32 epp_va,
 			     u32 sc_va, u32 sc_pa, u32 tmp_va, u32 tmp_pa,
+			     u32 m2u_copy_va, u32 m2u_copy_pa,
 			     u32 feature_mask, u32 direct_ldpid,
 			     u32 crypto_ok, u32 *feat_hit)
 {
@@ -2031,6 +2277,16 @@ static u32 dp_poll_direct_rx(volatile struct rtl_pe_shm *shm,
 						}
 					}
 				}
+				if (res == 0 && (feature_mask & RTL_PE_FEAT_M2U)) {
+					res = pe_try_m2u(shm, dma_desc, free_ring, rx_track,
+							 m2u_rules, dp, vp_va,
+							 cpu_port, lspid,
+							 m2u_copy_va, m2u_copy_pa,
+							 buf_va, dma, pkt_off, pkt_len,
+							 pa_eq, feat_hit);
+					if (res == 2)
+						continue;
+				}
 				if (res == 0 && (feature_mask & RTL_PE_FEAT_SRV6)) {
 					res = pe_try_srv6(shm, srv6_rules,
 							  tmp_va, buf_va, dma,
@@ -2085,7 +2341,8 @@ static void refresh_feature_flags(volatile struct rtl_pe_shm *shm,
 				f |= RTL_PE_FEAT_FLAG_HW_BOUND;
 			if (vp_ready && rx_ready &&
 			    (i == RTL_PE_FEAT_DIRECT_RX_BIT ||
-			     i == RTL_PE_FEAT_SRV6_BIT))
+			     i == RTL_PE_FEAT_SRV6_BIT ||
+			     i == RTL_PE_FEAT_M2U_BIT))
 				f |= RTL_PE_FEAT_FLAG_HW_BOUND;
 			if (vp_ready && rx_ready && crypto_ok &&
 			    i == RTL_PE_FEAT_IPSEC_BIT)
@@ -2109,14 +2366,18 @@ pe_main(volatile struct rtl_pe_shm *shm)
 		(volatile struct rtl_pe_ipsec_sa *)((u32)shm + (RTL_PE_IPSEC_SA_OFF - RTL_PE_MAILBOX_OFF));
 	volatile struct rtl_pe_srv6_rule *srv6_rules =
 		(volatile struct rtl_pe_srv6_rule *)((u32)shm + (RTL_PE_SRV6_TBL_OFF - RTL_PE_MAILBOX_OFF));
+	volatile struct rtl_pe_m2u_rule *m2u_rules =
+		(volatile struct rtl_pe_m2u_rule *)((u32)shm + (RTL_PE_M2U_TBL_OFF - RTL_PE_MAILBOX_OFF));
 	volatile u32 *rx_track =
 		(volatile u32 *)((u32)shm + (RTL_PE_RX_TRACK_OFF - RTL_PE_MAILBOX_OFF));
 	u32 epp_va = (u32)shm + (RTL_PE_EPP_RING_OFF - RTL_PE_MAILBOX_OFF);
 	u32 sc_va = (u32)shm + (RTL_PE_CRYPTO_SCRATCH_OFF - RTL_PE_MAILBOX_OFF);
 	u32 tmp_va = (u32)shm + (RTL_PE_CRYPTO_TMP_OFF - RTL_PE_MAILBOX_OFF);
+	u32 m2u_copy_va = (u32)shm + (RTL_PE_M2U_COPY_OFF - RTL_PE_MAILBOX_OFF);
 	u32 pe_dma = shm->pe_dma;
 	u32 sc_pa = pe_dma + RTL_PE_CRYPTO_SCRATCH_OFF;
 	u32 tmp_pa = pe_dma + RTL_PE_CRYPTO_TMP_OFF;
+	u32 m2u_copy_pa = pe_dma + RTL_PE_M2U_COPY_OFF;
 
 	struct pe_dp_state dp;
 	u32 core_id = shm->core_id & 1U;
@@ -2456,7 +2717,8 @@ pe_main(volatile struct rtl_pe_shm *shm)
 			u32 has_rx = (rx_ready && rx_pool_dma &&
 				      (feature_mask & (RTL_PE_FEAT_DIRECT_RX |
 						       RTL_PE_FEAT_IPSEC |
-						       RTL_PE_FEAT_SRV6))) ?
+						       RTL_PE_FEAT_SRV6 |
+						       RTL_PE_FEAT_M2U))) ?
 				     ((pe_rd32(PE_QM_EPP_STATUS1_VA) >> (core_id * 8U)) & 0xffU) : 0U;
 
 			if (has_tx || has_dma || has_q || has_rx) {
@@ -2468,11 +2730,13 @@ pe_main(volatile struct rtl_pe_shm *shm)
 					rec_n = dp_reclaim_dma(shm, free_ring, rx_track,
 							       &dp, vp_va, cpu_port);
 				if (has_rx)
-					drx_n = dp_poll_direct_rx(shm, dma_desc, rx_track,
-								  ipsec_sas, srv6_rules,
+					drx_n = dp_poll_direct_rx(shm, dma_desc, free_ring,
+								  rx_track, ipsec_sas,
+								  srv6_rules, m2u_rules,
 								  &dp, vp_va, core_id,
 								  rx_pool_dma, epp_va,
 								  sc_va, sc_pa, tmp_va, tmp_pa,
+								  m2u_copy_va, m2u_copy_pa,
 								  feature_mask, direct_ldpid,
 								  crypto_ok, &drx_hit);
 				if (has_tx)
@@ -2504,6 +2768,8 @@ pe_main(volatile struct rtl_pe_shm *shm)
 						feat_busy[RTL_PE_FEAT_IPSEC_BIT] += dt;
 					if (drx_hit & RTL_PE_FEAT_SRV6)
 						feat_busy[RTL_PE_FEAT_SRV6_BIT] += dt;
+					if (drx_hit & RTL_PE_FEAT_M2U)
+						feat_busy[RTL_PE_FEAT_M2U_BIT] += dt;
 					if (drx_hit & RTL_PE_FEAT_DIRECT_RX)
 						feat_busy[RTL_PE_FEAT_DIRECT_RX_BIT] += dt;
 					did_work = 1;
