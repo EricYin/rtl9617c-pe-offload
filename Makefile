@@ -11,7 +11,7 @@ include $(INCLUDE_DIR)/package.mk
 define KernelPackage/rtl9617c-pe
   SUBMENU:=Other modules
   TITLE:=Realtek Taurus (RTL9617C/9615C/9607DM) dual Taroko PE base driver
-  DEPENDS:=@TARGET_rtl9617c
+  DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c)
   FILES:=$(PKG_BUILD_DIR)/kmod/rtl9617c-pe.ko
   AUTOLOAD:=$(call AutoLoad,60,rtl9617c-pe)
   KCONFIG:=
@@ -27,7 +27,7 @@ define Package/rtl9617c-pe-offload
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Realtek Taurus (RTL9617C/9615C/9607DM) Taroko MIPS-I PE offload firmware & manager
-  DEPENDS:=@TARGET_rtl9617c +kmod-rtl9617c-pe +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +rpcd +rpcd-mod-ucode
+  DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c) +kmod-rtl9617c-pe +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +rpcd +rpcd-mod-ucode
 endef
 
 define Package/rtl9617c-pe-offload/description
