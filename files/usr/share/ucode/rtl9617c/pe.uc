@@ -120,6 +120,32 @@ function is_dir(path) {
 	return !!(st && st.type == 'directory');
 }
 
+let _soc_name_cache = null;
+
+function detect_soc_name() {
+	if (_soc_name_cache != null)
+		return _soc_name_cache;
+	let m = trim(fs.readfile('/sys/devices/soc0/machine') || '');
+	if (m != '' && m != 'unknown') {
+		_soc_name_cache = m;
+		return _soc_name_cache;
+	}
+	let compat = fs.readfile('/proc/device-tree/compatible') || '';
+	if (index(compat, 'rtl9615c') >= 0)
+		_soc_name_cache = 'RTL9615C';
+	else if (index(compat, 'rtl9607dm') >= 0)
+		_soc_name_cache = 'RTL9607DM';
+	else if (index(compat, 'rtl9607ds') >= 0)
+		_soc_name_cache = 'RTL9607DS';
+	else if (index(compat, 'rtl9607dq') >= 0)
+		_soc_name_cache = 'RTL9607DQ';
+	else if (index(compat, 'rtl9619') >= 0)
+		_soc_name_cache = 'RTL9619';
+	else
+		_soc_name_cache = 'RTL9617C';
+	return _soc_name_cache;
+}
+
 function read_str(path) {
 	let s = fs.readfile(path);
 	return s != null ? trim(s) : null;
@@ -843,6 +869,7 @@ export function status() {
 		delete c.feat_stats;
 
 	return {
+		soc: detect_soc_name(),
 		driver_loaded: driver_loaded || wifi.wfo_kernel_managed,
 		arch: 'Taroko RX5281 (MIPS-I)',
 		pe_clk_hz: pe_clk_hz,
