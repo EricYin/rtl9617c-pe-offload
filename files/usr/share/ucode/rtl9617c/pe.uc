@@ -6,9 +6,12 @@ import * as uci from 'uci';
 
 const SYS_ROOT = '/sys/kernel/rtl9617c_pe';
 const FW_OFFLOAD = 'rtl9617c/pe-offload.bin';
+const FW_WFO_RADIO_RX = 'rtl9617c/pe-radio-rx.bin';
+const FW_WFO_RADIO_TX = 'rtl9617c/pe-radio-tx.bin';
+const FW_WFO_RADIO_SPLIT = 'rtl9617c/pe-radio-{rx,tx}.bin';
 const FW_WFO_RADIO = 'rtl9617c/pe-radio.bin';
 const FW_WFO_LEGACY = 'rtl9617c/pe-wfo.bin';
-const FW_WFO = FW_WFO_RADIO;
+const FW_WFO = FW_WFO_RADIO_SPLIT;
 const MODULES_CONF = '/etc/modules.conf';
 const WFO_MOD_NAME = 'rtl9617c-wfo';
 const WFO_BEGIN_MARK = '# BEGIN rtl9617c-pe wfo-mode';
@@ -410,10 +413,14 @@ function detect_wireless() {
 	}
 	phys = sort(phys);
 
+	let has_split_fw = !!fs.access('/lib/firmware/' + FW_WFO_RADIO_RX, 'r') &&
+			   !!fs.access('/lib/firmware/' + FW_WFO_RADIO_TX, 'r');
 	let has_radio_fw = !!fs.access('/lib/firmware/' + FW_WFO_RADIO, 'r');
 	let has_legacy_fw = !!fs.access('/lib/firmware/' + FW_WFO_LEGACY, 'r');
-	let wfo_fw = has_radio_fw ? FW_WFO_RADIO : (has_legacy_fw ? FW_WFO_LEGACY : null);
-	let wfo_fw_present = has_radio_fw || has_legacy_fw;
+	let wfo_fw = has_split_fw ? FW_WFO_RADIO_SPLIT : (has_radio_fw ? FW_WFO_RADIO : (has_legacy_fw ? FW_WFO_LEGACY : null));
+	let wfo_fw_rx = has_split_fw ? FW_WFO_RADIO_RX : wfo_fw;
+	let wfo_fw_tx = has_split_fw ? FW_WFO_RADIO_TX : wfo_fw;
+	let wfo_fw_present = has_split_fw || has_radio_fw || has_legacy_fw;
 	let wfo_kmod_present = is_wfo_kmod_present();
 	let wfo_boot_enabled = wfo_kmod_present && !is_wfo_boot_disabled();
 
@@ -442,6 +449,8 @@ function detect_wireless() {
 		present: length(phys) > 0,
 		phys: phys,
 		wfo_fw: wfo_fw,
+		wfo_fw_rx: wfo_fw_rx,
+		wfo_fw_tx: wfo_fw_tx,
 		wfo_fw_present: wfo_fw_present,
 		wfo_kmod_present: wfo_kmod_present,
 		wfo_boot_enabled: wfo_boot_enabled,
@@ -773,7 +782,8 @@ export function status() {
 				push(cpus, 'CPU' + r.cpu);
 		}
 
-		let fw_name = wifi.wfo_fw || FW_WFO_RADIO;
+		let fw_rx_name = wifi.wfo_fw_rx || FW_WFO_RADIO_RX;
+		let fw_tx_name = wifi.wfo_fw_tx || FW_WFO_RADIO_TX;
 		let fb_pe0 = length(wifi.radios) ? wifi.radios[0].pe0_util : null;
 		let fb_pe1 = length(wifi.radios) ? wifi.radios[0].pe1_util : null;
 		if (cores[0].state != 'running') {
@@ -788,7 +798,7 @@ export function status() {
 			if (!cores[0].peaxi_clk_hz) cores[0].peaxi_clk_hz = peaxi_clk_hz;
 			cores[0].wfo = {
 				role: 'rx_uplink',
-				firmware: fw_name,
+				firmware: fw_rx_name,
 				radios: wifi.active_radios,
 				cap: pe0_cap,
 				ul_fwd: pe0_ul_fwd,
@@ -811,7 +821,7 @@ export function status() {
 			if (!cores[1].peaxi_clk_hz) cores[1].peaxi_clk_hz = peaxi_clk_hz;
 			cores[1].wfo = {
 				role: 'tx_downlink',
-				firmware: fw_name,
+				firmware: fw_tx_name,
 				radios: wifi.active_radios,
 				ni_sent: pe1_ni_sent,
 				ni_rec: pe1_ni_rec,
@@ -974,7 +984,7 @@ export function set_feature(id, enabled, pe) {
 	let wifi = detect_wireless();
 	let en = !!enabled;
 	if (wifi.wfo_kernel_managed && en)
-		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio-{rx,tx}.bin)' };
 
 	let cfg = load_cfg();
 	if (pe != null) {
@@ -1017,7 +1027,7 @@ export function set_params(params) {
 export function disable_all() {
 	let wifi = detect_wireless();
 	if (wifi.wfo_kernel_managed)
-		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio-{rx,tx}.bin)' };
 
 	if (wifi.present && !set_wfo_boot_disabled(true))
 		return { ok: false, error: 'failed to update /etc/modules.conf' };
@@ -1034,7 +1044,7 @@ export function disable_all() {
 export function run_selftest(core_id, iter, mode) {
 	let wifi = detect_wireless();
 	if (wifi.wfo_kernel_managed)
-		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio-{rx,tx}.bin)' };
 
 	let c = int(core_id);
 	if (c != 0 && c != 1)
@@ -1135,7 +1145,7 @@ function is_valid_ldpid(tok) {
 export function write_ipsec_sa(core_id, cmd) {
 	let wifi = detect_wireless();
 	if (wifi.wfo_kernel_managed)
-		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio-{rx,tx}.bin)' };
 
 	let c = int(core_id);
 	let s = trim('' + (cmd || ''));
@@ -1187,7 +1197,7 @@ export function write_ipsec_sa(core_id, cmd) {
 export function write_srv6_rule(core_id, cmd) {
 	let wifi = detect_wireless();
 	if (wifi.wfo_kernel_managed)
-		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio-{rx,tx}.bin)' };
 
 	let c = int(core_id);
 	let s = trim('' + (cmd || ''));
@@ -1256,7 +1266,7 @@ function is_valid_vid_tok(tok) {
 export function write_m2u_rule(core_id, cmd) {
 	let wifi = detect_wireless();
 	if (wifi.wfo_kernel_managed)
-		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio.bin)' };
+		return { ok: false, error: 'PE0/PE1 are actively managed by kernel Wi-Fi WFO (pe-radio-{rx,tx}.bin)' };
 
 	let c = int(core_id);
 	let s = trim('' + (cmd || ''));
@@ -1310,7 +1320,8 @@ export function get_log(core_id) {
 		let wifi = detect_wireless();
 		if (wifi.wfo_kernel_managed && length(wifi.radios) > 0) {
 			let lines = [];
-			push(lines, sprintf('# PE%d Kernel Wi-Fi WFO Telemetry (%s)', c, wifi.wfo_fw || FW_WFO_RADIO));
+			let core_fw = (c == 0) ? (wifi.wfo_fw_rx || FW_WFO_RADIO_RX) : (wifi.wfo_fw_tx || FW_WFO_RADIO_TX);
+			push(lines, sprintf('# PE%d Kernel Wi-Fi WFO Telemetry (%s)', c, core_fw));
 			for (let r in wifi.radios) {
 				let raw = read_str('/sys/kernel/debug/ieee80211/' + r.phy + '/pe_status');
 				if (!raw)
