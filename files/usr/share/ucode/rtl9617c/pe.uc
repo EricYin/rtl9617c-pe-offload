@@ -16,6 +16,11 @@ const MODULES_CONF = '/etc/modules.conf';
 const WFO_MOD_NAME = 'rtl9617c-wfo';
 const WFO_BEGIN_MARK = '# BEGIN rtl9617c-pe wfo-mode';
 const WFO_END_MARK = '# END rtl9617c-pe wfo-mode';
+const WFO_RECOVER_PATHS = [
+	'/sys/devices/platform/rtl9617c-pe-radio.0/recover',
+	'/sys/devices/platform/rtl9617c-pe-radio.1/recover',
+	'/sys/kernel/debug/rtl9617c_wfo/recover'
+];
 const LUCI_MENU_FILES = [
 	'/usr/share/luci/menu.d/luci-app-rtl9617c-qos-v2.json',
 	'/usr/share/luci/menu.d/luci-app-rtl9617c-qos.json',
@@ -213,6 +218,29 @@ function parse_kv_tokens(rest) {
 	return kv;
 }
 
+function clean_reason(s) {
+	if (s == null)
+		return '';
+	let v = trim('' + s);
+	if (v == '' || v == 'none' || v == '-' || v == 'n/a' || v == 'N/A')
+		return '';
+	return v;
+}
+
+function wd_state_rank(s) {
+	if (s == 'degraded')
+		return 3;
+	if (s == 'recovering')
+		return 2;
+	if (s == 'ok')
+		return 1;
+	return 0;
+}
+
+function pick_wd_state(a, b) {
+	return wd_state_rank(b) > wd_state_rank(a) ? b : a;
+}
+
 function parse_phy_driver(phy) {
 	let uev = read_str('/sys/class/ieee80211/' + phy + '/device/uevent');
 	if (!uev)
@@ -264,7 +292,8 @@ function parse_pe_status(phy) {
 		pe1_ni_rep: 0,
 		pe1_ni_fail: 0,
 		pe1_fault_cause: '00000000',
-		peers: 0
+		peers: 0,
+		watchdog: null
 	};
 
 	for (let line in split(raw, '\n')) {
@@ -311,6 +340,8 @@ function parse_pe_status(phy) {
 			r.pe1_ni_fail = int(kv.ni_fail || 0);
 		} else if (sec == 'pe1_fault') {
 			r.pe1_fault_cause = kv.cause || '00000000';
+			if ('badvaddr' in kv)
+				r.pe1_fault_badvaddr = kv.badvaddr;
 		} else if (sec == 'pe0_rx_mb') {
 			r.pe0_ul_en = (kv.ul_en == '1');
 			r.pe0_cap = int(kv.cap || 0);
@@ -321,6 +352,20 @@ function parse_pe_status(phy) {
 			r.pe0_ul_amsdu = int(kv.amsdu || 0);
 		} else if (sec == 'pe0_fault') {
 			r.pe0_fault_cause = kv.cause || '00000000';
+			if ('badvaddr' in kv)
+				r.pe0_fault_badvaddr = kv.badvaddr;
+		} else if (sec == 'watchdog') {
+			let wd_st = trim(kv.state || kv.watchdog_state || '');
+			r.watchdog = {
+				state: wd_st || 'ok',
+				recoveries: int(kv.recoveries || kv.recovery_count || kv.rec || 0),
+				failures: int(kv.failures || kv.recovery_failures || kv.fail || 0),
+				hangs: int(kv.hangs || kv.hang_count || 0),
+				faults: int(kv.faults || kv.fault_count || 0),
+				last_reason: clean_reason(kv.last_reason || kv.last_recovery_reason || kv.reason || ''),
+				last_ms: int(kv.last_ms || kv.last_recovery_ms || kv.recovery_ms || 0),
+				hb_interval_ms: int(kv.hb_interval_ms || kv.hb_ms || kv.interval_ms || 0)
+			};
 		} else if (sec == 'pe0_util' || sec == 'pe1_util') {
 			r[sec] = {
 				util_permille: int(kv.util_permille || 0),
@@ -531,9 +576,12 @@ function merge_stats_raw(raw, out) {
 			continue;
 		let k = m[1], v = m[2];
 		if (k == 'state' || k == 'mode' || k == 'cp0_prid' ||
-		    k == 'exc_cause' || k == 'exc_epc' || k == 'test_crc' ||
-		    k == 'rx_pool_dma' || k == 'crypto_rev') {
-			out[k] = v;
+		    k == 'exc_cause' || k == 'exc_epc' || k == 'exc_badvaddr' ||
+		    k == 'test_crc' || k == 'rx_pool_dma' || k == 'crypto_rev' ||
+		    k == 'watchdog_state') {
+			out[k] = trim(v);
+		} else if (k == 'last_recovery_reason') {
+			out[k] = clean_reason(v);
 		} else if (k == 'feature_mask') {
 			out.feature_mask = hex(v);
 		} else if (match(k, /^feat([0-9]+)$/)) {
@@ -554,7 +602,7 @@ function merge_stats_raw(raw, out) {
 				};
 			}
 		} else if (k in out) {
-			out[k] = int(v);
+			out[k] = int(v || 0);
 		}
 	}
 	return out;
@@ -578,6 +626,15 @@ function parse_stats(core_id) {
 		busy_cycles: 0,
 		exc_cause: '0x00000000',
 		exc_epc: '0x00000000',
+		exc_badvaddr: '0x00000000',
+		watchdog_state: '',
+		recovery_count: 0,
+		recovery_failures: 0,
+		hang_count: 0,
+		fault_count: 0,
+		last_recovery_reason: '',
+		last_recovery_ms: 0,
+		hb_interval_ms: 0,
 		test_crc: '0x00000000',
 		test_cycles: 0,
 		dma_vp_id: 255,
@@ -611,7 +668,7 @@ function merge_wfo_core_stats(core_id, core, fallback_wfo_util) {
 	let radio_raw = read_str(sprintf('/sys/devices/platform/rtl9617c-pe-radio.%d/stats', core_id));
 	if (radio_raw) {
 		merge_stats_raw(radio_raw, core);
-		return;
+		return true;
 	}
 	if (fallback_wfo_util) {
 		core.util_permille = fallback_wfo_util.util_permille;
@@ -622,6 +679,100 @@ function merge_wfo_core_stats(core_id, core, fallback_wfo_util) {
 		if (fallback_wfo_util.prid)
 			core.cp0_prid = '0x' + fallback_wfo_util.prid;
 	}
+	return false;
+}
+
+function aggregate_radio_watchdog(radios) {
+	let found = false;
+	let out = {
+		state: '',
+		recoveries: 0,
+		failures: 0,
+		hangs: 0,
+		faults: 0,
+		last_reason: '',
+		last_ms: 0,
+		hb_interval_ms: 0
+	};
+	for (let r in (radios || [])) {
+		if (!r.watchdog)
+			continue;
+		let rw = r.watchdog;
+		found = true;
+		out.state = pick_wd_state(out.state, rw.state || '');
+		if (rw.recoveries > out.recoveries) out.recoveries = rw.recoveries;
+		if (rw.failures > out.failures) out.failures = rw.failures;
+		if (rw.hangs > out.hangs) out.hangs = rw.hangs;
+		if (rw.faults > out.faults) out.faults = rw.faults;
+		if (rw.last_ms > out.last_ms) {
+			out.last_ms = rw.last_ms;
+			if (rw.last_reason)
+				out.last_reason = rw.last_reason;
+		} else if (!out.last_reason && rw.last_reason) {
+			out.last_reason = rw.last_reason;
+		}
+		if (rw.hb_interval_ms > out.hb_interval_ms)
+			out.hb_interval_ms = rw.hb_interval_ms;
+	}
+	return found ? out : null;
+}
+
+function build_wfo_watchdog(cores, wifi) {
+	let rwd = aggregate_radio_watchdog(wifi.radios);
+	let state = rwd ? rwd.state : '';
+	let recoveries = rwd ? rwd.recoveries : 0;
+	let failures = rwd ? rwd.failures : 0;
+	let hangs = rwd ? rwd.hangs : 0;
+	let faults = rwd ? rwd.faults : 0;
+	let last_reason = rwd ? rwd.last_reason : '';
+	let last_ms = rwd ? rwd.last_ms : 0;
+	let hb_interval_ms = rwd ? rwd.hb_interval_ms : 0;
+
+	let has_core_wd = false;
+	for (let c in cores) {
+		if (!c)
+			continue;
+		if (c.owner == 'kernel_wfo' || c.watchdog_state != '' ||
+		    c.recovery_count > 0 || c.recovery_failures > 0 ||
+		    c.hang_count > 0 || c.fault_count > 0 || c.hb_interval_ms > 0) {
+			has_core_wd = true;
+			state = pick_wd_state(state, c.watchdog_state || '');
+			if (c.recovery_count > recoveries) recoveries = c.recovery_count;
+			if (c.recovery_failures > failures) failures = c.recovery_failures;
+			if (c.last_recovery_ms > last_ms) {
+				last_ms = c.last_recovery_ms;
+				if (c.last_recovery_reason)
+					last_reason = c.last_recovery_reason;
+			} else if (!last_reason && c.last_recovery_reason) {
+				last_reason = c.last_recovery_reason;
+			}
+			if (c.hb_interval_ms > hb_interval_ms)
+				hb_interval_ms = c.hb_interval_ms;
+		}
+	}
+
+	let c0 = cores[0], c1 = cores[1];
+	if (has_core_wd && c0 && c1) {
+		/* pe-core exposes the global WFO watchdog counters on both cores. */
+		let c_hangs = c0.hang_count > c1.hang_count ? c0.hang_count : c1.hang_count;
+		let c_faults = c0.fault_count > c1.fault_count ? c0.fault_count : c1.fault_count;
+
+		if (!rwd || c_hangs > hangs)
+			hangs = c_hangs;
+		if (!rwd || c_faults > faults)
+			faults = c_faults;
+	}
+
+	return {
+		state: state || 'ok',
+		recoveries: recoveries,
+		failures: failures,
+		hangs: hangs,
+		faults: faults,
+		last_reason: clean_reason(last_reason),
+		last_ms: last_ms,
+		hb_interval_ms: hb_interval_ms
+	};
 }
 
 export function apply() {
@@ -786,14 +937,34 @@ export function status() {
 		let fw_tx_name = wifi.wfo_fw_tx || FW_WFO_RADIO_TX;
 		let fb_pe0 = length(wifi.radios) ? wifi.radios[0].pe0_util : null;
 		let fb_pe1 = length(wifi.radios) ? wifi.radios[0].pe1_util : null;
+		let fb_wd = aggregate_radio_watchdog(wifi.radios);
 		if (cores[0].state != 'running') {
 			cores[0].owner = 'kernel_wfo';
 			cores[0].state = (pe0_fault || total_faults > 0) ? 'fault' : 'running';
 			cores[0].mode = 'wifi_wfo';
 			cores[0].clk_gated = 0;
-			merge_wfo_core_stats(0, cores[0], fb_pe0);
-			if (pe0_fault || total_faults > 0)
+			let has_stats0 = merge_wfo_core_stats(0, cores[0], fb_pe0);
+			let wd0 = cores[0].watchdog_state || (fb_wd ? fb_wd.state : '');
+			if (wd0 == 'degraded')
+				cores[0].state = 'degraded';
+			else if (wd0 == 'recovering')
+				cores[0].state = 'recovering';
+			else if (pe0_fault || (!wd0 && total_faults > 0))
 				cores[0].state = 'fault';
+			else if (wd0 == 'ok' && !has_stats0)
+				cores[0].state = 'running';
+			if (!cores[0].watchdog_state && fb_wd) {
+				cores[0].watchdog_state = fb_wd.state || 'ok';
+				if (!cores[0].recovery_count) cores[0].recovery_count = fb_wd.recoveries;
+				if (!cores[0].recovery_failures) cores[0].recovery_failures = fb_wd.failures;
+				if (!cores[0].hang_count) cores[0].hang_count = fb_wd.hangs;
+				if (!cores[0].fault_count) cores[0].fault_count = fb_wd.faults;
+				if (!cores[0].last_recovery_reason) cores[0].last_recovery_reason = fb_wd.last_reason;
+				if (!cores[0].last_recovery_ms) cores[0].last_recovery_ms = fb_wd.last_ms;
+				if (!cores[0].hb_interval_ms) cores[0].hb_interval_ms = fb_wd.hb_interval_ms;
+			}
+			if (!cores[0].watchdog_state)
+				cores[0].watchdog_state = 'ok';
 			if (!cores[0].pe_clk_hz) cores[0].pe_clk_hz = pe_clk_hz;
 			if (!cores[0].peaxi_clk_hz) cores[0].peaxi_clk_hz = peaxi_clk_hz;
 			cores[0].wfo = {
@@ -806,7 +977,17 @@ export function status() {
 				ni_busy: pe0_ni_busy,
 				events: total_events,
 				faults: total_faults,
-				vps: vps
+				vps: vps,
+				watchdog: {
+					state: cores[0].watchdog_state,
+					recoveries: cores[0].recovery_count,
+					failures: cores[0].recovery_failures,
+					hangs: cores[0].hang_count,
+					faults: cores[0].fault_count,
+					last_reason: cores[0].last_recovery_reason,
+					last_ms: cores[0].last_recovery_ms,
+					hb_interval_ms: cores[0].hb_interval_ms
+				}
 			};
 		}
 		if (cores[1].state != 'running') {
@@ -814,9 +995,28 @@ export function status() {
 			cores[1].state = (pe1_fault || total_faults > 0) ? 'fault' : 'running';
 			cores[1].mode = 'wifi_wfo';
 			cores[1].clk_gated = 0;
-			merge_wfo_core_stats(1, cores[1], fb_pe1);
-			if (pe1_fault || total_faults > 0)
+			let has_stats1 = merge_wfo_core_stats(1, cores[1], fb_pe1);
+			let wd1 = cores[1].watchdog_state || (fb_wd ? fb_wd.state : '');
+			if (wd1 == 'degraded')
+				cores[1].state = 'degraded';
+			else if (wd1 == 'recovering')
+				cores[1].state = 'recovering';
+			else if (pe1_fault || (!wd1 && total_faults > 0))
 				cores[1].state = 'fault';
+			else if (wd1 == 'ok' && !has_stats1)
+				cores[1].state = 'running';
+			if (!cores[1].watchdog_state && fb_wd) {
+				cores[1].watchdog_state = fb_wd.state || 'ok';
+				if (!cores[1].recovery_count) cores[1].recovery_count = fb_wd.recoveries;
+				if (!cores[1].recovery_failures) cores[1].recovery_failures = fb_wd.failures;
+				if (!cores[1].hang_count) cores[1].hang_count = fb_wd.hangs;
+				if (!cores[1].fault_count) cores[1].fault_count = fb_wd.faults;
+				if (!cores[1].last_recovery_reason) cores[1].last_recovery_reason = fb_wd.last_reason;
+				if (!cores[1].last_recovery_ms) cores[1].last_recovery_ms = fb_wd.last_ms;
+				if (!cores[1].hb_interval_ms) cores[1].hb_interval_ms = fb_wd.hb_interval_ms;
+			}
+			if (!cores[1].watchdog_state)
+				cores[1].watchdog_state = 'ok';
 			if (!cores[1].pe_clk_hz) cores[1].pe_clk_hz = pe_clk_hz;
 			if (!cores[1].peaxi_clk_hz) cores[1].peaxi_clk_hz = peaxi_clk_hz;
 			cores[1].wfo = {
@@ -833,7 +1033,17 @@ export function status() {
 				events: total_events,
 				faults: total_faults,
 				peers: total_peers,
-				cpus: cpus
+				cpus: cpus,
+				watchdog: {
+					state: cores[1].watchdog_state,
+					recoveries: cores[1].recovery_count,
+					failures: cores[1].recovery_failures,
+					hangs: cores[1].hang_count,
+					faults: cores[1].fault_count,
+					last_reason: cores[1].last_recovery_reason,
+					last_ms: cores[1].last_recovery_ms,
+					hb_interval_ms: cores[1].hb_interval_ms
+				}
 			};
 		}
 	}
@@ -874,6 +1084,8 @@ export function status() {
 		});
 	}
 
+	let wfo_watchdog = build_wfo_watchdog(cores, wifi);
+
 	/* Strip raw feat_stats map from core objects to keep JSON tidy */
 	for (let c in cores)
 		delete c.feat_stats;
@@ -889,6 +1101,7 @@ export function status() {
 		pending_mode: pending_mode,
 		reboot_required: reboot_required,
 		wfo_locked: !!wifi.wfo_kernel_managed,
+		wfo_watchdog: wfo_watchdog,
 		params: cfg.params,
 		wireless: wifi,
 		cores: cores,
@@ -1329,10 +1542,10 @@ export function get_log(core_id) {
 				push(lines, sprintf('\n[%s · %s · %s]', r.phy, r.route_dev || '-', r.driver || 'rtw89'));
 				for (let line in split(raw, '\n')) {
 					if (c == 0) {
-						if (match(line, /^(slot|ni|irqs|rx|pe0_|peer\[)/))
+						if (match(line, /^(slot|ni|irqs|watchdog|rx|pe0_|peer\[)/))
 							push(lines, line);
 					} else {
-						if (match(line, /^(slot|ni|irqs|tx|pe1_|peer\[)/))
+						if (match(line, /^(slot|ni|irqs|watchdog|tx|pe1_|peer\[)/))
 							push(lines, line);
 					}
 				}
@@ -1341,4 +1554,24 @@ export function get_log(core_id) {
 		}
 	}
 	return { ok: true, core: c, log: s };
+}
+
+export function recover_wfo() {
+	let tried_any = false;
+	let last_err = null;
+
+	for (let path in WFO_RECOVER_PATHS) {
+		if (!fs.stat(path))
+			continue;
+		tried_any = true;
+		let n = fs.writefile(path, '1\n');
+		if (n != null && n > 0)
+			return { ok: true, path: path };
+		last_err = (type(fs.error) == 'function' ? fs.error() : null) || ('failed to write ' + path);
+	}
+
+	if (!tried_any)
+		return { ok: false, error: 'WFO recovery interface not available' };
+
+	return { ok: false, error: 'WFO recovery failed: ' + last_err };
 }

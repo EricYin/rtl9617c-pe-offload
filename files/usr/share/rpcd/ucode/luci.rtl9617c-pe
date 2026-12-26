@@ -84,6 +84,11 @@ return {
 			call: function(req) {
 				return pe.get_log(req.args.core);
 			}
+		},
+		recover_wfo: {
+			call: function() {
+				return pe.recover_wfo();
+			}
 		}
 	}
 };
