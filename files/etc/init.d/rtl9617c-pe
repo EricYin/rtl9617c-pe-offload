@@ -9,6 +9,10 @@ start() {
 
 stop() {
 	[ -d /sys/kernel/rtl9617c_pe ] || return 0
+	if [ -d /sys/devices/platform/rtl9617c-pe-radio.0 ] || \
+	   [ -d /sys/devices/platform/rtl9617c-pe-radio.1 ]; then
+		return 0
+	fi
 	for c in 0 1; do
 		[ -w "/sys/kernel/rtl9617c_pe/pe${c}/enable" ] && echo 0 > "/sys/kernel/rtl9617c_pe/pe${c}/enable" 2>/dev/null || true
 	done

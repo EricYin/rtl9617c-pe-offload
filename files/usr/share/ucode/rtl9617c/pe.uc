@@ -444,7 +444,23 @@ function set_wfo_boot_disabled(disable) {
 	}
 
 	let content = length(kept) > 0 ? (join('\n', kept) + '\n') : '';
-	return fs.writefile(MODULES_CONF, content) != null;
+	let tmp = sprintf('%s.tmp.%d', MODULES_CONF, time());
+	let f = fs.open(tmp, 'w');
+	if (!f)
+		return false;
+	let written = f.write(content);
+	if (type(f.flush) == 'function')
+		f.flush();
+	f.close();
+	if (written == null || written != length(content)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	if (!fs.rename(tmp, MODULES_CONF)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
 }
 
 function detect_wireless() {
@@ -940,7 +956,7 @@ export function status() {
 		let fb_wd = aggregate_radio_watchdog(wifi.radios);
 		if (cores[0].state != 'running') {
 			cores[0].owner = 'kernel_wfo';
-			cores[0].state = (pe0_fault || total_faults > 0) ? 'fault' : 'running';
+			cores[0].state = 'running';
 			cores[0].mode = 'wifi_wfo';
 			cores[0].clk_gated = 0;
 			let has_stats0 = merge_wfo_core_stats(0, cores[0], fb_pe0);
@@ -949,10 +965,14 @@ export function status() {
 				cores[0].state = 'degraded';
 			else if (wd0 == 'recovering')
 				cores[0].state = 'recovering';
-			else if (pe0_fault || (!wd0 && total_faults > 0))
-				cores[0].state = 'fault';
-			else if (wd0 == 'ok' && !has_stats0)
-				cores[0].state = 'running';
+			else if (!has_stats0) {
+				if (wd0 == 'ok' && wifi.active_radios > 0)
+					cores[0].state = 'running';
+				else if (pe0_fault || (!wd0 && total_faults > 0))
+					cores[0].state = 'fault';
+				else if (wd0 == 'ok')
+					cores[0].state = 'running';
+			}
 			if (!cores[0].watchdog_state && fb_wd) {
 				cores[0].watchdog_state = fb_wd.state || 'ok';
 				if (!cores[0].recovery_count) cores[0].recovery_count = fb_wd.recoveries;
@@ -992,7 +1012,7 @@ export function status() {
 		}
 		if (cores[1].state != 'running') {
 			cores[1].owner = 'kernel_wfo';
-			cores[1].state = (pe1_fault || total_faults > 0) ? 'fault' : 'running';
+			cores[1].state = 'running';
 			cores[1].mode = 'wifi_wfo';
 			cores[1].clk_gated = 0;
 			let has_stats1 = merge_wfo_core_stats(1, cores[1], fb_pe1);
@@ -1001,10 +1021,14 @@ export function status() {
 				cores[1].state = 'degraded';
 			else if (wd1 == 'recovering')
 				cores[1].state = 'recovering';
-			else if (pe1_fault || (!wd1 && total_faults > 0))
-				cores[1].state = 'fault';
-			else if (wd1 == 'ok' && !has_stats1)
-				cores[1].state = 'running';
+			else if (!has_stats1) {
+				if (wd1 == 'ok' && wifi.active_radios > 0)
+					cores[1].state = 'running';
+				else if (pe1_fault || (!wd1 && total_faults > 0))
+					cores[1].state = 'fault';
+				else if (wd1 == 'ok')
+					cores[1].state = 'running';
+			}
 			if (!cores[1].watchdog_state && fb_wd) {
 				cores[1].watchdog_state = fb_wd.state || 'ok';
 				if (!cores[1].recovery_count) cores[1].recovery_count = fb_wd.recoveries;
